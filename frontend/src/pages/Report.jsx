@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { api, dmy, dt, fmtDuration } from '../api.js'
+import { Link, useLocation } from 'react-router-dom'
+import { api, dmy, dt, fmtDuration, makeReturnState } from '../api.js'
 
 const FEEDBACK_FIELDS = [
   ['phone', 'Phone Number *'],
@@ -19,10 +19,19 @@ const FEEDBACK_FIELDS = [
 ]
 
 export default function Report() {
+  const location = useLocation()
+  const restored = location.state?.restore
   const [d, setD] = useState(null)
   const [err, setErr] = useState('')
-  const [search, setSearch] = useState('')
-  const [typeFilter, setTypeFilter] = useState('ALL') // 'ALL' | 'Problem' | 'Feature request' | 'Objection'
+  const [flash, setFlash] = useState(location.state?.flash || '')
+  const [search, setSearch] = useState(restored?.search || '')
+  const [typeFilter, setTypeFilter] = useState(restored?.typeFilter || 'ALL') // 'ALL' | 'Problem' | 'Feature request' | 'Objection'
+
+  useEffect(() => {
+    if (location.state?.flash) setFlash(location.state.flash)
+  }, [location.state])
+
+  const linkState = makeReturnState(location, 'Feedback Report', { search, typeFilter })
 
   // Import State
   const [showImport, setShowImport] = useState(false)
@@ -169,6 +178,13 @@ export default function Report() {
           </a>
         </div>
       </div>
+
+      {flash && (
+        <div className="flash ok" style={{ marginBottom: '0.85rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>{flash}</span>
+          <button type="button" className="link" onClick={() => setFlash('')}>✕</button>
+        </div>
+      )}
 
       {/* Import Feedback Section */}
       {showImport && (
@@ -452,15 +468,21 @@ export default function Report() {
           <span>Sales Objections</span>
           <small className="muted">Pricing, timing, or competitor doubts</small>
         </div>
+
+        <div className="stat" style={{ borderTop: '3px solid #dc2626', background: '#fff5f5' }}>
+          <b style={{ color: '#be123c' }}>{summary.close_reasons_count || 0}</b>
+          <span>🔒 Close Reasons</span>
+          <small className="muted">Feedback keywords logged when closing</small>
+        </div>
       </div>
 
       {/* Frequency Groups */}
-      <h2 style={{ marginTop: '1.5rem' }}>Top Recurring Issues &amp; Requests</h2>
-      <div className="grid3" style={{ marginBottom: '1.5rem' }}>
+      <h2 style={{ marginTop: '1.5rem' }}>Top Recurring Issues &amp; Close Keywords</h2>
+      <div className="grid4" style={{ marginBottom: '1.5rem' }}>
         {Object.entries(d.groups).map(([t, groupItems]) => (
-          <section className="card" key={t} style={{ borderTop: `4px solid ${t === 'Problem' ? 'var(--bad)' : t === 'Feature request' ? 'var(--purple)' : 'var(--warn)'}` }}>
+          <section className="card" key={t} style={{ borderTop: `4px solid ${t === 'Problem' ? 'var(--bad)' : t === 'Feature request' ? 'var(--purple)' : t === 'Close Reason' ? '#be123c' : 'var(--warn)'}` }}>
             <h3 style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>{t}s</span>
+              <span>{t === 'Close Reason' ? '🔒 Close Keywords' : t + 's'}</span>
               <span className="badge" style={{ fontSize: '0.75rem' }}>{groupItems.length} types</span>
             </h3>
 
@@ -491,7 +513,7 @@ export default function Report() {
       <div className="row" style={{ marginTop: '2rem', marginBottom: '0.75rem' }}>
         <h2 style={{ margin: 0 }}>Detailed Feedback Log ({items.length})</h2>
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          {['ALL', 'Problem', 'Feature request', 'Objection'].map((btnType) => (
+          {['ALL', 'Problem', 'Feature request', 'Objection', 'Close Reason'].map((btnType) => (
             <button
               key={btnType}
               type="button"
@@ -499,7 +521,7 @@ export default function Report() {
               style={{ padding: '0.35rem 0.75rem', fontSize: '0.85rem' }}
               onClick={() => setTypeFilter(btnType)}
             >
-              {btnType === 'ALL' ? 'All Feedback' : btnType + 's'}
+              {btnType === 'ALL' ? 'All Feedback' : btnType === 'Close Reason' ? '🔒 Close Reasons' : btnType + 's'}
             </button>
           ))}
         </div>
@@ -542,7 +564,7 @@ export default function Report() {
                   <tr key={r.id}>
                     <td>{dmy(r.contact_date)}</td>
                     <td>
-                      <Link to={'/customers/' + r.customer_id} style={{ fontWeight: 600 }}>
+                      <Link to={'/customers/' + r.customer_id} state={linkState} style={{ fontWeight: 600 }}>
                         {r.business_name || r.customer_name || 'Customer'}
                       </Link>
                       {r.customer_name && r.business_name && (
@@ -564,8 +586,10 @@ export default function Report() {
                     </td>
                     <td>
                       {r.issue_type ? (
-                        <span className={'badge ' + (r.issue_type === 'Problem' ? 'tag-problem' : r.issue_type === 'Feature request' ? 'tag-feature' : 'tag-objection')}>
-                          {r.issue_type}
+                        <span
+                          className={'badge ' + (r.issue_type === 'Problem' ? 'tag-problem' : r.issue_type === 'Feature request' ? 'tag-feature' : r.issue_type === 'Close Reason' ? 'status-expired' : 'tag-objection')}
+                        >
+                          {r.issue_type === 'Close Reason' ? '🔒 Close Reason' : r.issue_type}
                         </span>
                       ) : (
                         <span className="badge">General</span>

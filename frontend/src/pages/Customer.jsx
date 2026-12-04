@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
-import { api, dmy, dt, fmtDuration, followupDueText } from '../api.js'
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { api, dmy, dt, fmtDuration, followupDueText, expiryDueText, getCustomerStage, localIsoDate } from '../api.js'
 import { useApp } from '../App.jsx'
 
 const blank = {
@@ -50,6 +50,12 @@ export default function Customer() {
   const isNew = !id
   const { meta, user, reloadMeta } = useApp()
   const nav = useNavigate()
+  const location = useLocation()
+  const originState = location.state && location.state.from ? location.state : null
+  const returnTo = originState?.from || null
+  const returnLabel = originState?.fromLabel || 'All Customers'
+  const returnRestore = originState?.restore || null
+  const [returnAfterSave, setReturnAfterSave] = useState(true)
   const [f, setF] = useState(blank)
   const [history, setHistory] = useState([])
   const [msg, setMsg] = useState(null)
@@ -143,7 +149,7 @@ export default function Customer() {
   const getTomorrowDate = () => {
     const d = new Date()
     d.setDate(d.getDate() + 1)
-    return d.toISOString().slice(0, 10)
+    return localIsoDate(d)
   }
 
   const renderWaTemplate = (templateBody) => {
@@ -391,18 +397,65 @@ export default function Customer() {
     }
   }
 
-  const handleQuickClose = async () => {
-    if (!window.confirm('Close this customer? They will be marked as Closed and next follow-up will be cleared so they cannot be reached again.')) return
+  // Close customer with feedback keyword modal state
+  const [showCloseModal, setShowCloseModal] = useState(false)
+  const [closeKeyword, setCloseKeyword] = useState('Not Interested')
+  const [customCloseKeyword, setCustomCloseKeyword] = useState('')
+  const [closeNotes, setCloseNotes] = useState('')
+  const [closeMethod, setCloseMethod] = useState('Call')
+
+  const closeKeywordOptions = (meta?.close_keywords && meta.close_keywords.length > 0)
+    ? meta.close_keywords
+    : ['Not Interested', 'Using Other Software', 'Price Too High', 'Business Closed', 'Wrong Number / Invalid', 'No Requirement Now', 'Duplicate Account', 'Do Not Call (DND)']
+
+  const handleQuickClose = () => {
+    setCloseKeyword(closeKeywordOptions[0] || 'Not Interested')
+    setCustomCloseKeyword('')
+    setCloseNotes('')
+    setCloseMethod('Call')
+    setShowCloseModal(true)
+  }
+
+  const submitQuickClose = async (e) => {
+    e.preventDefault()
+    const kw = (closeKeyword === '__CUSTOM__' ? customCloseKeyword : closeKeyword).trim()
+    if (!kw) {
+      setMsg({ t: 'error', m: 'Please pick or type a close reason keyword.' })
+      return
+    }
+    const combinedFeedback = closeNotes.trim() ? `${kw} — ${closeNotes.trim()}` : kw
     setBusy(true)
     try {
-      await api('/customers/' + id, {
-        method: 'PUT',
-        body: toBody({ ...f, status: 'Closed', next_followup_date: null })
+      await api(`/customers/${id}/followups`, {
+        method: 'POST',
+        body: {
+          contact_date: meta?.today || localIsoDate(),
+          method: closeMethod || 'Call',
+          outcome: 'Answered',
+          issue_type: 'Close Reason',
+          issue: kw,
+          feedback: combinedFeedback,
+          next_action: '',
+          next_followup_date: null,
+          status: 'Closed',
+          duration_seconds: 0
+        }
       })
-      setMsg({ t: 'ok', m: 'Customer has been marked as Closed (Do Not Reach).' })
+      setShowCloseModal(false)
+      const closedMsg = `🔒 Closed ${f.business_name || f.customer_name || f.phone} (${kw})`
+      if (returnTo) {
+        nav(returnTo, {
+          state: {
+            ...(returnRestore ? { restore: returnRestore } : {}),
+            flash: closedMsg
+          }
+        })
+        return
+      }
+      setMsg({ t: 'ok', m: `${closedMsg}. This customer will no longer appear in follow-up lists.` })
       load()
-    } catch (e) {
-      setMsg({ t: 'error', m: e.message })
+    } catch (ex) {
+      setMsg({ t: 'error', m: ex.message })
     } finally {
       setBusy(false)
     }
@@ -468,11 +521,11 @@ export default function Customer() {
   const addDaysToFollowup = (days) => {
     const d = new Date()
     d.setDate(d.getDate() + days)
-    const dateStr = d.toISOString().slice(0, 10)
+    const dateStr = localIsoDate(d)
     setFu((x) => ({
       ...x,
       next_followup_date: dateStr,
-      status: x.status || 'Follow-up Scheduled'
+      status: ['', 'Not Contacted', 'Expired', 'Contacted'].includes(x.status) ? 'Follow-up Scheduled' : x.status
     }))
   }
 
@@ -499,7 +552,7 @@ export default function Customer() {
     try {
       if (isNew) {
         const r = await api('/customers', { method: 'POST', body: toBody(f) })
-        nav('/customers/' + r.id)
+        nav('/customers/' + r.id, { state: originState || undefined })
       } else {
         await api('/customers/' + id, { method: 'PUT', body: toBody(f) })
         setMsg({ t: 'ok', m: 'Customer profile updated successfully.' })
@@ -508,7 +561,7 @@ export default function Customer() {
       }
     } catch (ex) {
       if (ex.status === 409 && ex.detail && ex.detail.existing_id && isNew) {
-        nav('/customers/' + ex.detail.existing_id)
+        nav('/customers/' + ex.detail.existing_id, { state: originState || undefined })
       } else {
         setMsg({ t: 'error', m: ex.message })
       }
@@ -522,16 +575,45 @@ export default function Customer() {
     setMsg(null)
     setBusy(true)
     try {
+      let finalIssueType = fu.issue_type
+      let finalIssue = (fu.issue || '').trim()
+      let finalFeedback = (fu.feedback || '').trim()
+      if (fu.status === 'Closed') {
+        if (!finalIssue) {
+          finalIssue = 'Not Interested'
+        }
+        if (!finalIssueType) {
+          finalIssueType = 'Close Reason'
+        }
+        if (!finalFeedback) {
+          finalFeedback = finalIssue
+        } else if (finalIssue && !finalFeedback.toLowerCase().includes(finalIssue.toLowerCase())) {
+          finalFeedback = `${finalIssue} — ${finalFeedback}`
+        }
+      }
       const payload = {
         ...fu,
+        issue_type: finalIssueType,
+        issue: finalIssue,
+        feedback: finalFeedback,
         duration_seconds: Number(fu.duration_seconds || 0),
-        next_followup_date: fu.next_followup_date || null
+        next_followup_date: fu.status === 'Closed' ? null : (fu.next_followup_date || null)
       }
       await api(`/customers/${id}/followups`, { method: 'POST', body: payload })
       setFu({ ...fu0, status: fu.status || f.status })
       setCallSeconds(0)
       setTimerActive(false)
-      setMsg({ t: 'ok', m: `Follow-up saved! (Call duration: ${fmtDuration(payload.duration_seconds)})` })
+      const savedMsg = `✅ Follow-up saved for ${f.business_name || f.customer_name || f.phone}! (Call duration: ${fmtDuration(payload.duration_seconds)})`
+      if (returnTo && returnAfterSave) {
+        nav(returnTo, {
+          state: {
+            ...(returnRestore ? { restore: returnRestore } : {}),
+            flash: savedMsg
+          }
+        })
+        return
+      }
+      setMsg({ t: 'ok', m: savedMsg })
       load()
     } catch (ex) {
       setMsg({ t: 'error', m: ex.message })
@@ -544,7 +626,11 @@ export default function Customer() {
     if (!window.confirm('Permanently delete this customer and their complete follow-up history?')) return
     try {
       await api('/customers/' + id, { method: 'DELETE' })
-      nav('/customers')
+      if (returnTo) {
+        nav(returnTo, { state: returnRestore ? { restore: returnRestore } : undefined })
+      } else {
+        nav('/customers')
+      }
     } catch (ex) {
       setMsg({ t: 'error', m: ex.message })
     }
@@ -554,6 +640,7 @@ export default function Customer() {
 
   const dueInfo = f.next_followup_date ? followupDueText(f.next_followup_date, meta.today) : null
   const formDueInfo = fu.next_followup_date ? followupDueText(fu.next_followup_date, meta.today) : null
+  const stage = getCustomerStage(f, meta?.today)
 
   const assignedStaff = meta.staff && meta.staff.find((u) => String(u.id) === String(f.assigned_to))
   const assignedStaffName = assignedStaff ? assignedStaff.name : (f.assigned_to ? 'Staff #' + f.assigned_to : 'Unassigned')
@@ -562,8 +649,12 @@ export default function Customer() {
     <>
       {/* Top Breadcrumb Navigation & Admin Controls */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem' }}>
-        <Link to="/customers" style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
-          ← Back to All Customers
+        <Link
+          to={returnTo || '/customers'}
+          state={returnTo && returnRestore ? { restore: returnRestore } : undefined}
+          style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+        >
+          ← Back to {returnTo ? returnLabel : 'All Customers'}
         </Link>
         {!isNew && (
           <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
@@ -604,6 +695,29 @@ export default function Customer() {
           {f.next_action && <small>Scheduled Action: <i>{f.next_action}</i></small>}
         </div>
       )}
+
+      {/* Trial / Subscription Expiry Banner */}
+      {!isNew && f.trial_end_date && (() => {
+        const exp = expiryDueText(f.trial_end_date, meta.today)
+        if (!exp) return null
+        const isExp = exp.kind === 'bad'
+        return (
+          <div
+            className={'flash ' + (isExp ? 'error' : exp.kind === 'warn' ? 'ok' : '')}
+            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', background: isExp ? '#fef2f2' : '#f0fdf4', borderColor: isExp ? '#f87171' : '#4ade80' }}
+          >
+            <div>
+              <b>{isExp ? '⚠️ Plan / Trial Expired: ' : '⏳ Plan / Trial Expiry: '}</b>
+              <span>{dmy(f.trial_end_date)}</span> — <span style={{ fontWeight: 700 }}>{exp.text}</span>
+            </div>
+            {f.subscription_type && (
+              <span className={'badge sub-' + (f.subscription_type || 'Free').toLowerCase()}>
+                {f.subscription_type} Plan
+              </span>
+            )}
+          </div>
+        )
+      })()}
 
       {/* Live Call Duration Banner if Active */}
       {!isNew && (timerActive || callSeconds > 0) && (
@@ -701,7 +815,7 @@ export default function Customer() {
         </section>
       ) : (
         <>
-          <section style={{ background: '#fff', border: '1px solid #e2e8f0', borderLeft: '5px solid #2563eb', borderRadius: '16px', padding: '1.25rem 1.5rem', marginBottom: '1.5rem', boxShadow: '0 1px 3px rgba(0,0,0,0.05)' }}>
+          <section style={{ background: '#fff', border: '1px solid #e2e8f0', borderLeft: `6px solid ${stage.stripe}`, borderRadius: '16px', padding: '1.25rem 1.5rem', marginBottom: '1.5rem', boxShadow: '0 1px 3px rgba(0,0,0,0.05)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem' }}>
               <div>
                 {/* Title & Badges */}
@@ -709,6 +823,12 @@ export default function Customer() {
                   <h1 style={{ margin: 0, fontSize: '1.65rem', color: '#0f172a' }}>
                     {f.business_name || f.customer_name || f.phone}
                   </h1>
+                  <span
+                    className="badge"
+                    style={{ background: stage.bg, color: stage.color, border: `1px solid ${stage.border}`, fontWeight: 800, fontSize: '0.84rem' }}
+                  >
+                    {stage.label}
+                  </span>
                   {f.status && (
                     <span className={'badge ' + (f.status === 'Converted to Paid' ? 'status-paid' : f.status === 'Closed' ? 'status-closed' : 's4')}>
                       {f.status}
@@ -1295,7 +1415,14 @@ export default function Customer() {
                           type="date"
                           name="next_followup_date"
                           value={fu.next_followup_date}
-                          onChange={on(setFu)}
+                          onChange={(e) => {
+                            const val = e.target.value
+                            setFu((x) => ({
+                              ...x,
+                              next_followup_date: val,
+                              status: val && ['', 'Not Contacted', 'Expired', 'Contacted'].includes(x.status) ? 'Follow-up Scheduled' : x.status
+                            }))
+                          }}
                           style={{ margin: 0, flex: '1 1 140px', padding: '0.45rem 0.65rem', fontSize: '0.85rem', borderRadius: '8px', border: '1px solid #cbd5e1' }}
                         />
                         <div style={{ display: 'flex', gap: '0.25rem', flexWrap: 'wrap' }}>
@@ -1359,32 +1486,81 @@ export default function Customer() {
                   )}
                 </div>
 
-                <button
-                  type="submit"
-                  className="btn"
-                  disabled={busy}
-                  style={{
-                    background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
-                    color: '#fff',
-                    border: '0',
-                    borderRadius: '8px',
-                    padding: '0.6rem 1.4rem',
-                    fontSize: '0.92rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    boxShadow: '0 2px 6px rgba(16, 185, 129, 0.25)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '0.4rem'
-                  }}
-                >
-                  💾 Save Follow-up &amp; Record Call
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', flexWrap: 'wrap' }}>
+                  {returnTo && (
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.82rem', color: '#475569', fontWeight: 600, margin: 0, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={returnAfterSave}
+                        onChange={(e) => setReturnAfterSave(e.target.checked)}
+                        style={{ width: 'auto', margin: 0 }}
+                      />
+                      Return to {returnLabel} after saving
+                    </label>
+                  )}
+                  <button
+                    type="submit"
+                    className="btn"
+                    disabled={busy}
+                    style={{
+                      background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                      color: '#fff',
+                      border: '0',
+                      borderRadius: '8px',
+                      padding: '0.6rem 1.4rem',
+                      fontSize: '0.92rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      boxShadow: '0 2px 6px rgba(16, 185, 129, 0.25)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '0.4rem'
+                    }}
+                  >
+                    💾 Save Follow-up &amp; Record Call
+                  </button>
+                </div>
               </div>
 
               {fu.status === 'Closed' && (
-                <div className="flash warn" style={{ margin: '0.75rem 0 0', fontSize: '0.82rem', borderLeft: '4px solid var(--bad)', background: '#fffbeb' }}>
-                  🔒 <b>Customer Marked as Closed:</b> Next follow-up is cleared. This customer will not be scheduled for further outreach.
+                <div style={{ margin: '0.75rem 0 0', padding: '0.8rem 1rem', borderRadius: '10px', border: '1px solid #fecaca', borderLeft: '4px solid var(--bad)', background: '#fff5f5' }}>
+                  <div style={{ fontSize: '0.84rem', fontWeight: 700, color: '#991b1b', marginBottom: '0.45rem' }}>
+                    🔒 Select Close Feedback Keyword (shown in Reports):
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', marginBottom: '0.55rem' }}>
+                    {closeKeywordOptions.map((kw) => {
+                      const active = fu.issue === kw
+                      return (
+                        <button
+                          key={kw}
+                          type="button"
+                          onClick={() => setFu((x) => ({ ...x, issue_type: 'Close Reason', issue: kw }))}
+                          style={{
+                            padding: '0.28rem 0.65rem',
+                            borderRadius: '999px',
+                            fontSize: '0.78rem',
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            border: active ? '1.5px solid #dc2626' : '1px solid #fca5a5',
+                            background: active ? '#dc2626' : '#ffffff',
+                            color: active ? '#ffffff' : '#991b1b'
+                          }}
+                        >
+                          {active ? '✓ ' : ''}{kw}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Or type custom close keyword (e.g. Competitor Tally, Budget next year)..."
+                    value={fu.issue}
+                    onChange={(e) => setFu((x) => ({ ...x, issue_type: 'Close Reason', issue: e.target.value }))}
+                    style={{ margin: 0, padding: '0.4rem 0.65rem', fontSize: '0.84rem', background: '#fff' }}
+                  />
+                  <div style={{ fontSize: '0.78rem', color: '#7f1d1d', marginTop: '0.4rem' }}>
+                    Customer will be permanently removed from all active follow-up queues.
+                  </div>
                 </div>
               )}
             </form>
@@ -2004,6 +2180,114 @@ export default function Customer() {
                   style={{ background: '#25D366', borderColor: '#16a34a', color: '#fff' }}
                 >
                   {waBusy ? 'Sending…' : '🚀 Send WhatsApp Message'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Close Customer With Keyword Modal */}
+      {showCloseModal && (
+        <div style={waModalOverlayStyle}>
+          <div className="card narrow" style={{ background: '#fff', margin: 'auto', width: '92%', maxWidth: '520px', boxShadow: 'var(--shadow-lg)', borderTop: '5px solid #dc2626' }}>
+            <div className="row" style={{ alignItems: 'center', marginBottom: '0.5rem' }}>
+              <h2 style={{ margin: 0, fontSize: '1.2rem', color: '#991b1b', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                🔒 Close Customer &amp; Log Reason Keyword
+              </h2>
+              <button type="button" className="link" onClick={() => setShowCloseModal(false)} style={{ fontSize: '1.2rem', color: '#64748b' }}>✕</button>
+            </div>
+            <p className="muted" style={{ fontSize: '0.86rem', margin: '0 0 0.85rem' }}>
+              Closing <b>{f.business_name || f.customer_name || f.phone}</b> removes them from all follow-up lists and saves the keyword in Reports.
+            </p>
+
+            <form onSubmit={submitQuickClose}>
+              <div style={{ marginBottom: '0.85rem' }}>
+                <label style={{ margin: '0 0 0.4rem', fontSize: '0.84rem', fontWeight: 700, color: '#334155' }}>
+                  Select Close Reason Keyword *
+                </label>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                  {closeKeywordOptions.map((kw) => {
+                    const active = closeKeyword === kw
+                    return (
+                      <button
+                        key={kw}
+                        type="button"
+                        onClick={() => setCloseKeyword(kw)}
+                        style={{
+                          padding: '0.32rem 0.7rem',
+                          borderRadius: '999px',
+                          fontSize: '0.8rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          border: active ? '1.5px solid #dc2626' : '1px solid #cbd5e1',
+                          background: active ? '#dc2626' : '#f8fafc',
+                          color: active ? '#ffffff' : '#334155'
+                        }}
+                      >
+                        {active ? '✓ ' : ''}{kw}
+                      </button>
+                    )
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setCloseKeyword('__CUSTOM__')}
+                    style={{
+                      padding: '0.32rem 0.7rem',
+                      borderRadius: '999px',
+                      fontSize: '0.8rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      border: closeKeyword === '__CUSTOM__' ? '1.5px solid #2563eb' : '1px dashed #94a3b8',
+                      background: closeKeyword === '__CUSTOM__' ? '#2563eb' : '#ffffff',
+                      color: closeKeyword === '__CUSTOM__' ? '#ffffff' : '#475569'
+                    }}
+                  >
+                    + Custom Keyword
+                  </button>
+                </div>
+              </div>
+
+              {closeKeyword === '__CUSTOM__' && (
+                <label style={{ fontSize: '0.84rem' }}>
+                  Custom Close Keyword *
+                  <input
+                    type="text"
+                    required
+                    maxLength={120}
+                    placeholder="e.g. Switched to Zoho, Shop closed permanently..."
+                    value={customCloseKeyword}
+                    onChange={(e) => setCustomCloseKeyword(e.target.value)}
+                    autoFocus
+                  />
+                </label>
+              )}
+
+              <label style={{ fontSize: '0.84rem' }}>
+                Contact Method
+                <select value={closeMethod} onChange={(e) => setCloseMethod(e.target.value)}>
+                  {(meta?.methods || ['Call', 'WhatsApp', 'SMS', 'Email']).map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+              </label>
+
+              <label style={{ fontSize: '0.84rem' }}>
+                Additional Feedback / Notes (Optional)
+                <textarea
+                  rows={2}
+                  placeholder="Any extra context from the customer..."
+                  value={closeNotes}
+                  onChange={(e) => setCloseNotes(e.target.value)}
+                />
+              </label>
+
+              <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end', marginTop: '0.75rem' }}>
+                <button type="button" className="btn alt" onClick={() => setShowCloseModal(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn danger" disabled={busy}>
+                  {busy ? 'Closing…' : '🔒 Confirm Close Customer'}
                 </button>
               </div>
             </form>

@@ -1,18 +1,27 @@
 import React, { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { api, dmy, dt, fmtDuration, followupDueText } from '../api.js'
+import { Link, useLocation } from 'react-router-dom'
+import { api, dmy, dt, fmtDuration, followupDueText, localIsoDate, makeReturnState } from '../api.js'
 import { useApp } from '../App.jsx'
 
 export default function Dashboard() {
   const { meta, user } = useApp()
-  const [tab, setTab] = useState('calls') // 'calls' | 'pipeline'
+  const location = useLocation()
+  const restored = location.state?.restore
+  const [tab, setTab] = useState(restored?.tab || 'calls') // 'calls' | 'pipeline'
   const [dash, setDash] = useState(null)
   const [agentDash, setAgentDash] = useState(null)
   const [err, setErr] = useState('')
+  const [flash, setFlash] = useState(location.state?.flash || '')
 
   // Calling tab filters
-  const [selectedUser, setSelectedUser] = useState(user.role === 'admin' ? 'all' : 'my')
-  const [selectedDate, setSelectedDate] = useState(meta?.today || new Date().toISOString().slice(0, 10))
+  const [selectedUser, setSelectedUser] = useState(restored?.selectedUser || (user.role === 'admin' ? 'all' : 'my'))
+  const [selectedDate, setSelectedDate] = useState(restored?.selectedDate || meta?.today || localIsoDate())
+
+  useEffect(() => {
+    if (location.state?.flash) setFlash(location.state.flash)
+  }, [location.state])
+
+  const linkState = makeReturnState(location, 'Dashboard', { tab, selectedUser, selectedDate })
 
   useEffect(() => {
     api('/dashboard')
@@ -36,12 +45,15 @@ export default function Dashboard() {
 
   const pipelineTiles = [
     ['Total Customers', s.total, '/customers', 'pri'],
-    ['Added in 7 Days', s.new_last_7_days, '/customers', ''],
-    ['Expired (Follow up)', s.expired, '/customers?status=Expired', 'bad'],
+    ['📥 New Installs (7d)', s.new_last_7_days, '/installs-report', 'pri'],
+    ['⏳ Trial Expiry (This Wk)', s.queue_this_week ?? (s.expiry_this_week || 0), '/expiries?tab=this_week', 'warn'],
+    ['📅 Trial Expiry (Next Wk)', s.queue_next_week ?? (s.expiry_next_week || 0), '/expiries?tab=next_week', 'pri'],
+    ['⚠️ Trial Expired (Last Wk)', s.queue_last_week ?? (s.expiry_last_week || 0), '/expiries?tab=last_week', 'bad'],
+    ['🔴 Trial Expired (Status)', s.expired, '/customers?status=Expired', 'bad'],
     ['Not Contacted', s.not_contacted, '/customers?status=Not%20Contacted', 'warn'],
     ['Due Today', s.due_today, '/customers?due=today', 'warn'],
     ['Overdue', s.overdue, '/customers?due=overdue', 'bad'],
-    ['Paid Conversions', s.paid, '/customers?status=Converted%20to%20Paid', 'good'],
+    ['💎 Paid & Paid Expiries', s.paid, '/paid-followups', 'purple'],
     ['Closed (Archived)', s.closed || 0, '/customers?status=Closed', ''],
   ]
 
@@ -49,6 +61,12 @@ export default function Dashboard() {
 
   return (
     <>
+      {flash && (
+        <div className="flash ok" style={{ marginBottom: '0.85rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>{flash}</span>
+          <button type="button" className="link" onClick={() => setFlash('')}>✕</button>
+        </div>
+      )}
       <div className="row" style={{ marginBottom: '1rem' }}>
         <div>
           <h1 style={{ margin: 0 }}>Dashboard</h1>
@@ -273,7 +291,7 @@ export default function Dashboard() {
                           </span>
                         </td>
                         <td>
-                          <Link to={'/customers/' + c.customer_id} style={{ fontWeight: 600 }}>
+                          <Link to={'/customers/' + c.customer_id} state={linkState} style={{ fontWeight: 600 }}>
                             {c.business_name || c.customer_name || 'Customer'}
                           </Link>
                           {c.customer_name && c.business_name && (
@@ -414,7 +432,7 @@ export default function Dashboard() {
                     return (
                       <tr key={c.id}>
                         <td>
-                          <Link to={'/customers/' + c.id} style={{ fontWeight: 600 }}>
+                          <Link to={'/customers/' + c.id} state={linkState} style={{ fontWeight: 600 }}>
                             {c.business_name || '(no business name)'}
                           </Link>
                         </td>
