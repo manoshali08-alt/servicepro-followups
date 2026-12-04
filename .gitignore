@@ -11,3 +11,9 @@ run_test_*.py
 scan_qr_live.html
 seed_meta_templates.py
 *.log
+migrate_*.py
+check_*.py
+setup_*.py
+verify_*.py
+scratch_*.py
+local_*.db

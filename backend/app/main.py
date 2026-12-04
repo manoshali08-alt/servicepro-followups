@@ -12,7 +12,8 @@ from openpyxl import Workbook
 from pydantic import BaseModel, Field
 
 from .core import importer, posthog, whatsapp
-from .core.constants import CLOSED, ISSUE_TYPES, METHODS, OUTCOMES, STATUSES
+from .core.db import get_mssql_connection
+from .core.constants import CLOSE_KEYWORDS, CLOSED, ISSUE_TYPES, METHODS, OUTCOMES, STATUSES
 from .core.phone import normalize_phone
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -173,19 +174,60 @@ def iso(v, label):
     return v
 
 
+def next_day_str(d_str):
+    try:
+        return (datetime.strptime(str(d_str)[:10], "%Y-%m-%d").date() + timedelta(days=1)).isoformat()
+    except Exception:
+        return None
+
+
+def add_date_range(w, p, expr, start_date, end_date, not_null=False):
+    sd = (start_date or "").strip()
+    ed = (end_date or "").strip()
+    if sd and re.match(r"^\d{4}-\d{2}-\d{2}$", sd):
+        w.append(f"{expr} IS NOT NULL AND {expr} >= ?" if not_null else f"{expr} >= ?")
+        p.append(sd)
+    if ed and re.match(r"^\d{4}-\d{2}-\d{2}$", ed):
+        nd = next_day_str(ed)
+        if nd:
+            w.append(f"{expr} IS NOT NULL AND {expr} < ?" if not_null else f"{expr} < ?")
+            p.append(nd)
+        else:
+            w.append(f"{expr} IS NOT NULL AND {expr} <= ?" if not_null else f"{expr} <= ?")
+            p.append(ed)
+
+
 def create_app(overrides=None):
-    cfg = {"database": os.environ.get("DATABASE_PATH", str(ROOT / "data" / "servicepro.db")),
-           "env": os.environ.get("APP_ENV", "development"), "tz": os.environ.get("APP_TIMEZONE", "Asia/Kolkata"),
-           "admin_email": os.environ.get("ADMIN_EMAIL", ""), "admin_password": os.environ.get("ADMIN_PASSWORD", ""),
-           "static": os.environ.get("STATIC_DIR", str(ROOT / "static"))}
+    cfg = {
+        "db_type": os.environ.get("DB_TYPE", "mssql" if os.environ.get("MSSQL_HOST") else "sqlite").lower(),
+        "mssql_host": os.environ.get("MSSQL_HOST", "72.61.246.168"),
+        "mssql_port": os.environ.get("MSSQL_PORT", "1433"),
+        "mssql_user": os.environ.get("MSSQL_USER", "CMP"),
+        "mssql_password": os.environ.get("MSSQL_PASSWORD", "Sr@983683"),
+        "mssql_database": os.environ.get("MSSQL_DATABASE", "ComplaintManagement"),
+        "database": os.environ.get("DATABASE_PATH", str(ROOT / "data" / "servicepro.db")),
+        "env": os.environ.get("APP_ENV", "development"),
+        "tz": os.environ.get("APP_TIMEZONE", "Asia/Kolkata"),
+        "admin_email": os.environ.get("ADMIN_EMAIL", ""),
+        "admin_password": os.environ.get("ADMIN_PASSWORD", ""),
+        "static": os.environ.get("STATIC_DIR", str(ROOT / "static"))
+    }
     cfg.update(overrides or {})
     prod = cfg["env"] == "production"
     app = FastAPI(title="ServicePro Follow-ups", docs_url=None if prod else "/api/docs", redoc_url=None,
                   openapi_url=None if prod else "/api/openapi.json")
-    Path(cfg["database"]).parent.mkdir(parents=True, exist_ok=True)
     fails = {}
 
     def connect():
+        if cfg.get("db_type") == "mssql" and cfg.get("mssql_host"):
+            return get_mssql_connection(
+                host=cfg["mssql_host"],
+                user=cfg["mssql_user"],
+                password=cfg["mssql_password"],
+                database=cfg["mssql_database"],
+                port=cfg["mssql_port"]
+            )
+        Path(cfg["database"]).parent.mkdir(parents=True, exist_ok=True)
         c = sqlite3.connect(cfg["database"], timeout=15, check_same_thread=False)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON")
@@ -193,6 +235,8 @@ def create_app(overrides=None):
         return c
 
     def migrate():
+        if cfg.get("db_type") == "mssql":
+            return
         c = connect()
         c.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY)")
         done = {r[0] for r in c.execute("SELECT name FROM schema_migrations")}
@@ -350,6 +394,29 @@ def create_app(overrides=None):
         c.close()
     migrate()
 
+    def ensure_admin():
+        email = (cfg.get("admin_email") or "admin@servicepro.com").strip().lower()
+        password = cfg.get("admin_password") or "admin@123"
+        try:
+            c = connect()
+            u = c.execute("SELECT id, email, name, role FROM users WHERE email=?", (email,)).fetchone()
+            if not u:
+                c.execute("INSERT INTO users (name,email,password_hash,role,active) VALUES ('Admin',?,?,'admin',1)",
+                          (email, hash_pw(password)))
+                c.commit()
+                print(f"[Admin Setup] Created default admin user: {email}")
+            else:
+                c.execute("UPDATE users SET password_hash=?, active=1 WHERE email=?",
+                          (hash_pw(password), email))
+                c.commit()
+                print(f"[Admin Setup] Updated admin password for: {email}")
+            all_u = c.execute("SELECT id, name, email, role, active FROM users").fetchall()
+            print("[Registered Users]:", [(r["id"], r["name"], r["email"], r["role"]) for r in all_u])
+            c.close()
+        except Exception as e:
+            print(f"[Admin Setup] Warning: {e}")
+    ensure_admin()
+
     def get_db():
         c = connect()
         try:
@@ -443,8 +510,22 @@ def create_app(overrides=None):
             outcomes = []
         if not outcomes:
             outcomes = list(OUTCOMES)
+        try:
+            db_close_kws = [
+                r[0] for r in db.execute(
+                    "SELECT MIN(issue) AS kw FROM followups WHERE issue_type='Close Reason' AND TRIM(issue)<>'' GROUP BY LOWER(TRIM(issue)) ORDER BY COUNT(*) DESC"
+                )
+            ]
+        except Exception:
+            db_close_kws = []
+        close_kws = list(CLOSE_KEYWORDS)
+        seen_kw = {k.lower() for k in close_kws}
+        for kw in db_close_kws:
+            if kw and kw.strip().lower() not in seen_kw:
+                close_kws.append(kw.strip())
+                seen_kw.add(kw.strip().lower())
         return {"statuses": STATUSES, "methods": METHODS, "outcomes": outcomes, "issue_types": ISSUE_TYPES,
-                "closed": list(CLOSED), "staff": staff, "fields": importer.FIELDS,
+                "close_keywords": close_kws, "closed": list(CLOSED), "staff": staff, "fields": importer.FIELDS,
                 "feedback_fields": importer.FEEDBACK_FIELDS, "today": today().isoformat()}
 
     # ---------- outcomes (dynamic) ----------
@@ -468,12 +549,38 @@ def create_app(overrides=None):
             pass
         return {"ok": True, "name": name}
 
+    def expiry_queue_sql(prefix="", include_paid=False):
+        paid_guard = "" if include_paid else f"({prefix}subscription_type IS NULL OR {prefix}subscription_type <> 'Paid') AND ({prefix}paid IS NULL OR {prefix}paid = 0) AND "
+        return (
+            f"{paid_guard}{prefix}status NOT IN ('Converted to Paid', 'Not Interested', 'Closed') "
+            f"AND ({prefix}last_contact_date IS NULL OR {prefix}last_contact_date = '' OR "
+            f"(SUBSTRING({prefix}last_contact_date, 1, 10) < ? AND {prefix}status IN ('Follow-up Needed', 'Follow-up Scheduled') "
+            f"AND ({prefix}next_followup_date IS NULL OR {prefix}next_followup_date = '' OR SUBSTRING({prefix}next_followup_date, 1, 10) <= ?)))"
+        )
+
+    EXPIRY_QUEUE_SQL = expiry_queue_sql("")
+    EXPIRY_QUEUE_SQL_C = expiry_queue_sql("c.")
+
     # ---------- dashboard ----------
     @app.get("/api/dashboard")
     def dashboard(u=Depends(current_user), db=Depends(get_db)):
-        t, week = today().isoformat(), (today() + timedelta(days=7)).isoformat()
+        today_date = today()
+        t = today_date.isoformat()
+        week = (today_date + timedelta(days=7)).isoformat()
         open_ = "status NOT IN ('Converted to Paid','Not Interested','Closed') AND next_followup_date"
         q = lambda sql, *p: db.execute(sql, p).fetchone()[0]
+
+        start_this_week = today_date - timedelta(days=today_date.weekday())
+        end_this_week = start_this_week + timedelta(days=6)
+        start_last_week = start_this_week - timedelta(days=7)
+        end_last_week = start_this_week - timedelta(days=1)
+        start_next_week = start_this_week + timedelta(days=7)
+        end_next_week = start_next_week + timedelta(days=6)
+
+        tw_start, tw_end = start_this_week.isoformat(), end_this_week.isoformat()
+        lw_start, lw_end = start_last_week.isoformat(), end_last_week.isoformat()
+        nw_start, nw_end = start_next_week.isoformat(), end_next_week.isoformat()
+
         stats = {"total": q("SELECT COUNT(*) FROM customers"),
                  "new_last_7_days": q("SELECT COUNT(*) FROM customers WHERE created_at >= datetime('now','-7 days')"),
                  "not_contacted": q("SELECT COUNT(*) FROM customers WHERE status='Not Contacted'"),
@@ -482,7 +589,15 @@ def create_app(overrides=None):
                  "overdue": q(f"SELECT COUNT(*) FROM customers WHERE {open_}<?", t),
                  "upcoming": q(f"SELECT COUNT(*) FROM customers WHERE {open_}>? AND next_followup_date<=?", t, week),
                  "paid": q("SELECT COUNT(*) FROM customers WHERE status='Converted to Paid' OR paid=1"),
-                 "closed": q("SELECT COUNT(*) FROM customers WHERE status='Closed'")}
+                 "closed": q("SELECT COUNT(*) FROM customers WHERE status='Closed'"),
+                 "expiry_last_week": q("SELECT COUNT(*) FROM customers WHERE trial_end_date IS NOT NULL AND trial_end_date >= ? AND trial_end_date <= ?", lw_start, lw_end),
+                 "expiry_this_week": q("SELECT COUNT(*) FROM customers WHERE trial_end_date IS NOT NULL AND trial_end_date >= ? AND trial_end_date <= ?", tw_start, tw_end),
+                 "expiry_next_week": q("SELECT COUNT(*) FROM customers WHERE trial_end_date IS NOT NULL AND trial_end_date >= ? AND trial_end_date <= ?", nw_start, nw_end),
+                 "queue_last_week": q(f"SELECT COUNT(*) FROM customers WHERE {EXPIRY_QUEUE_SQL} AND trial_end_date IS NOT NULL AND trial_end_date >= ? AND trial_end_date <= ?", t, t, lw_start, lw_end),
+                 "queue_this_week": q(f"SELECT COUNT(*) FROM customers WHERE {EXPIRY_QUEUE_SQL} AND trial_end_date IS NOT NULL AND trial_end_date >= ? AND trial_end_date <= ?", t, t, tw_start, tw_end),
+                 "queue_next_week": q(f"SELECT COUNT(*) FROM customers WHERE {EXPIRY_QUEUE_SQL} AND trial_end_date IS NOT NULL AND trial_end_date >= ? AND trial_end_date <= ?", t, t, nw_start, nw_end),
+                 "queue_today": q(f"SELECT COUNT(*) FROM customers WHERE {EXPIRY_QUEUE_SQL} AND trial_end_date IS NOT NULL AND trial_end_date = ?", t, t, t),
+                 "queue_overdue": q(f"SELECT COUNT(*) FROM customers WHERE {EXPIRY_QUEUE_SQL} AND trial_end_date IS NOT NULL AND trial_end_date < ?", t, t, t)}
         due = db.execute(f"SELECT c.*, u.name AS staff FROM customers c LEFT JOIN users u ON u.id=c.assigned_to "
                          f"WHERE c.{open_}<=? ORDER BY c.next_followup_date LIMIT 15", (t,)).fetchall()
         return {"stats": stats, "due": [dict(r) for r in due]}
@@ -505,6 +620,8 @@ def create_app(overrides=None):
             w.append(f"({clause})")
         if a.get("status") in STATUSES:
             w.append("c.status=?"); p.append(a["status"])
+        elif a.get("show_closed") != "1":
+            w.append("c.status <> 'Closed'")
         if a.get("subscription") in ("Paid", "Trial", "Free"):
             w.append("c.subscription_type=?"); p.append(a["subscription"])
         if a.get("user_status") in ("Active", "Inactive"):
@@ -523,8 +640,49 @@ def create_app(overrides=None):
             w.append(f"{open_}<?"); p.append(t)
         elif due == "upcoming":
             w.append(f"{open_}>? AND c.next_followup_date<=?"); p += [t, (today() + timedelta(days=7)).isoformat()]
+
+        # Expiry / End Date filters
+        exp = a.get("expiry") or ""
+        today_date = today()
+        start_this_week = today_date - timedelta(days=today_date.weekday())
+        end_this_week = start_this_week + timedelta(days=6)
+        start_last_week = start_this_week - timedelta(days=7)
+        end_last_week = start_this_week - timedelta(days=1)
+        start_next_week = start_this_week + timedelta(days=7)
+        end_next_week = start_next_week + timedelta(days=6)
+
+        if exp == "this_week":
+            w.append("c.trial_end_date IS NOT NULL AND c.trial_end_date >= ? AND c.trial_end_date <= ?")
+            p += [start_this_week.isoformat(), end_this_week.isoformat()]
+        elif exp == "next_week":
+            w.append("c.trial_end_date IS NOT NULL AND c.trial_end_date >= ? AND c.trial_end_date <= ?")
+            p += [start_next_week.isoformat(), end_next_week.isoformat()]
+        elif exp == "last_week":
+            w.append("c.trial_end_date IS NOT NULL AND c.trial_end_date >= ? AND c.trial_end_date <= ?")
+            p += [start_last_week.isoformat(), end_last_week.isoformat()]
+        elif exp == "today":
+            w.append("c.trial_end_date IS NOT NULL AND c.trial_end_date = ?")
+            p.append(today_date.isoformat())
+        elif exp == "overdue":
+            w.append("c.trial_end_date IS NOT NULL AND c.trial_end_date < ? AND c.status NOT IN ('Converted to Paid', 'Closed')")
+            p.append(today_date.isoformat())
+
+        if exp and a.get("show_all") != "1" and a.get("status") not in STATUSES:
+            q_sql = expiry_queue_sql("c.", include_paid=(a.get("subscription") == "Paid"))
+            w.append(q_sql)
+            p += [t, t]
+        elif exp and not a.get("subscription"):
+            w.append("(c.subscription_type IS NULL OR c.subscription_type <> 'Paid') AND (c.paid IS NULL OR c.paid = 0)")
+
+        expiry_from = (a.get("expiry_from") or "").strip()
+        expiry_to = (a.get("expiry_to") or "").strip()
+        add_date_range(w, p, "c.trial_end_date", expiry_from, expiry_to, not_null=True)
+
         if (a.get("import_id") or "").isdigit():
             w.append("c.import_id=?"); p.append(int(a["import_id"]))
+        signup_from = (a.get("signup_from") or "").strip()
+        signup_to = (a.get("signup_to") or "").strip()
+        add_date_range(w, p, "COALESCE(NULLIF(c.signup_date, ''), c.created_at)", signup_from, signup_to)
         return (" WHERE " + " AND ".join(w)) if w else "", p
 
     @app.get("/api/customers")
@@ -538,15 +696,25 @@ def create_app(overrides=None):
         sort_by = a.get("sort")
         if sort_by == "recent":
             order_by = "c.created_at DESC, c.id DESC"
+        elif sort_by == "signup":
+            order_by = "COALESCE(c.signup_date, c.created_at) DESC, c.id DESC"
         elif sort_by == "activity":
             order_by = "c.last_activity DESC, c.usage_count DESC, c.id DESC"
+        elif sort_by == "expiry":
+            order_by = "CASE WHEN c.trial_end_date IS NULL THEN 1 ELSE 0 END ASC, c.trial_end_date ASC, c.id DESC"
+        elif sort_by == "expiry_desc":
+            order_by = "CASE WHEN c.trial_end_date IS NULL THEN 1 ELSE 0 END ASC, c.trial_end_date DESC, c.id DESC"
+        elif a.get("expiry") in ("this_week", "next_week", "today"):
+            order_by = "c.trial_end_date ASC, c.id DESC"
+        elif a.get("expiry") in ("last_week", "overdue"):
+            order_by = "c.trial_end_date DESC, c.id DESC"
         else:
             # Default requested: Paid users first, then highest usage_count DESC, then recent activity
             order_by = "CASE WHEN c.paid=1 OR c.subscription_type='Paid' THEN 1 ELSE 2 END ASC, c.usage_count DESC, c.last_activity DESC, c.id DESC"
 
         rows = db.execute(f"SELECT c.*, u.name AS staff FROM customers c LEFT JOIN users u ON u.id=c.assigned_to{where} "
                           f"ORDER BY {order_by} LIMIT 50 OFFSET ?", p + [(page - 1) * 50]).fetchall()
-        return {"items": [dict(r) for r in rows], "total": total, "page": page, "pages": max(1, (total + 49) // 50)}
+        return {"items": [dict(r) for r in rows], "total": total, "install_count": total, "page": page, "pages": max(1, (total + 49) // 50)}
 
     @app.post("/api/posthog/sync")
     def sync_posthog(u=Depends(current_user), db=Depends(get_db)):
@@ -597,9 +765,12 @@ def create_app(overrides=None):
 
     @app.put("/api/customers/{cid}")
     def update_customer(cid: int, m: CustomerIn, u=Depends(current_user), db=Depends(get_db)):
-        if not db.execute("SELECT 1 FROM customers WHERE id=?", (cid,)).fetchone():
+        existing = db.execute("SELECT id, paid, subscription_type FROM customers WHERE id=?", (cid,)).fetchone()
+        if not existing:
             raise HTTPException(404, "Customer not found")
         d = clean_customer(m, db)
+        if existing["paid"] == 1 or existing["subscription_type"] == "Paid":
+            d["paid"] = 1
         try:
             db.execute(f"UPDATE customers SET {','.join(k + '=?' for k in COLS)}, updated_at=datetime('now') WHERE id=?",
                        [d[k] for k in COLS] + [cid])
@@ -625,10 +796,12 @@ def create_app(overrides=None):
         status = m.status or c["status"]
         if m.method not in METHODS + [""] or m.issue_type not in ISSUE_TYPES + [""] or status not in STATUSES:
             raise HTTPException(422, "Invalid selection")
-        if status == "Not Contacted":
-            status = "Contacted"
         # If status is Closed or in CLOSED, clear next_followup_date so we cannot reach another time
         nd = None if status in CLOSED else iso(m.next_followup_date, "next follow-up")
+        if status == "Not Contacted":
+            status = "Follow-up Scheduled" if nd else "Contacted"
+        elif status == "Expired" and nd:
+            status = "Follow-up Scheduled"
         dur = max(0, int(m.duration_seconds or 0))
         outcome = m.outcome.strip()
         if outcome:
@@ -641,9 +814,17 @@ def create_app(overrides=None):
                    (cid, cd, m.method, outcome, m.feedback.strip(), m.issue_type, m.issue.strip(),
                     m.next_action.strip(), nd, u["id"], dur))
         last = max(x for x in [c["last_contact_date"], cd] if x)
-        db.execute("UPDATE customers SET last_contact_date=?, contact_method=?, next_followup_date=?, status=?, paid=?, "
-                   "updated_at=datetime('now') WHERE id=?",
-                   (last, m.method or c["contact_method"], nd, status, 1 if status == "Converted to Paid" else 0, cid))
+        is_paid_cust = 1 if (status == "Converted to Paid" or c["paid"] == 1 or c["subscription_type"] == "Paid") else 0
+        fb_val = m.feedback.strip()
+        if status == "Closed" and (fb_val or m.issue.strip()):
+            close_fb = fb_val or m.issue.strip()
+            db.execute("UPDATE customers SET last_contact_date=?, contact_method=?, next_followup_date=?, status=?, paid=?, "
+                       "feedback=?, updated_at=datetime('now') WHERE id=?",
+                       (last, m.method or c["contact_method"], nd, status, is_paid_cust, close_fb, cid))
+        else:
+            db.execute("UPDATE customers SET last_contact_date=?, contact_method=?, next_followup_date=?, status=?, paid=?, "
+                       "updated_at=datetime('now') WHERE id=?",
+                       (last, m.method or c["contact_method"], nd, status, is_paid_cust, cid))
         db.commit()
         return {"ok": True}
 
@@ -855,6 +1036,7 @@ def create_app(overrides=None):
             "problems_count": sum(1 for r in items if r["issue_type"] == "Problem"),
             "features_count": sum(1 for r in items if r["issue_type"] == "Feature request"),
             "objections_count": sum(1 for r in items if r["issue_type"] == "Objection"),
+            "close_reasons_count": sum(1 for r in items if r["issue_type"] == "Close Reason"),
         }
         return {"groups": groups, "items": [dict(r) for r in items], "customer_feedback": [dict(r) for r in rec], "summary": summary}
 
@@ -1008,33 +1190,34 @@ def create_app(overrides=None):
                 is_all = False
                 uid = u["id"]
 
+        t_next = next_day_str(t) or t
         team_calls = db.execute(
             "SELECT f.*, c.business_name, c.customer_name, c.phone, c.status AS customer_status, u.name AS staff "
             "FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id "
-            "WHERE f.contact_date=? ORDER BY f.id DESC", (t,)
+            "WHERE f.contact_date >= ? AND f.contact_date < ? ORDER BY f.id DESC", (t, t_next)
         ).fetchall()
 
         if is_all:
             displayed_calls = team_calls
             outcomes_rows = db.execute(
-                "SELECT outcome, COUNT(*) as cnt FROM followups WHERE contact_date=? GROUP BY outcome", (t,)
+                "SELECT outcome, COUNT(*) as cnt FROM followups WHERE contact_date >= ? AND contact_date < ? GROUP BY outcome", (t, t_next)
             ).fetchall()
             conversions = db.execute(
-                "SELECT COUNT(DISTINCT customer_id) FROM followups WHERE contact_date=? "
-                "AND customer_id IN (SELECT id FROM customers WHERE status='Converted to Paid')", (t,)
+                "SELECT COUNT(DISTINCT customer_id) FROM followups WHERE contact_date >= ? AND contact_date < ? "
+                "AND customer_id IN (SELECT id FROM customers WHERE status='Converted to Paid')", (t, t_next)
             ).fetchone()[0]
         else:
             displayed_calls = db.execute(
                 "SELECT f.*, c.business_name, c.customer_name, c.phone, c.status AS customer_status, u.name AS staff "
                 "FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id "
-                "WHERE f.contact_date=? AND f.user_id=? ORDER BY f.id DESC", (t, uid)
+                "WHERE f.contact_date >= ? AND f.contact_date < ? AND f.user_id=? ORDER BY f.id DESC", (t, t_next, uid)
             ).fetchall()
             outcomes_rows = db.execute(
-                "SELECT outcome, COUNT(*) as cnt FROM followups WHERE contact_date=? AND user_id=? GROUP BY outcome", (t, uid)
+                "SELECT outcome, COUNT(*) as cnt FROM followups WHERE contact_date >= ? AND contact_date < ? AND user_id=? GROUP BY outcome", (t, t_next, uid)
             ).fetchall()
             conversions = db.execute(
-                "SELECT COUNT(DISTINCT customer_id) FROM followups WHERE contact_date=? AND user_id=? "
-                "AND customer_id IN (SELECT id FROM customers WHERE status='Converted to Paid')", (t, uid)
+                "SELECT COUNT(DISTINCT customer_id) FROM followups WHERE contact_date >= ? AND contact_date < ? AND user_id=? "
+                "AND customer_id IN (SELECT id FROM customers WHERE status='Converted to Paid')", (t, t_next, uid)
             ).fetchone()[0]
 
         outcomes = {r["outcome"] or "Unspecified": r["cnt"] for r in outcomes_rows}
@@ -1046,8 +1229,8 @@ def create_app(overrides=None):
         leaderboard = db.execute(
             "SELECT u.id, u.name, COUNT(f.id) AS calls_count, COALESCE(SUM(f.duration_seconds), 0) AS total_seconds, "
             "SUM(CASE WHEN f.outcome='Answered' THEN 1 ELSE 0 END) AS answered_count "
-            "FROM users u LEFT JOIN followups f ON f.user_id=u.id AND f.contact_date=? "
-            "WHERE u.active=1 GROUP BY u.id ORDER BY calls_count DESC, total_seconds DESC", (t,)
+            "FROM users u LEFT JOIN followups f ON f.user_id=u.id AND f.contact_date >= ? AND f.contact_date < ? "
+            "WHERE u.active=1 GROUP BY u.id, u.name ORDER BY calls_count DESC, total_seconds DESC", (t, t_next)
         ).fetchall()
 
         return {
@@ -1072,23 +1255,15 @@ def create_app(overrides=None):
     # ---------- call reports ----------
     def build_call_filters(a, current_user_obj):
         w, p = [], []
-        user_param = a.get("user_id")
-        if current_user_obj["role"] != "admin":
-            w.append("f.user_id = ?")
-            p.append(current_user_obj["id"])
-        elif user_param and user_param != "all" and user_param.isdigit():
+        user_param = str(a.get("user_id") or "").strip()
+        if user_param and user_param != "all" and user_param.isdigit():
             w.append("f.user_id = ?")
             p.append(int(user_param))
+        elif user_param == "my":
+            w.append("f.user_id = ?")
+            p.append(current_user_obj["id"])
 
-        start_date = a.get("start_date")
-        if start_date:
-            w.append("f.contact_date >= ?")
-            p.append(start_date)
-
-        end_date = a.get("end_date")
-        if end_date:
-            w.append("f.contact_date <= ?")
-            p.append(end_date)
+        add_date_range(w, p, "f.contact_date", a.get("start_date"), a.get("end_date"))
 
         outcome = a.get("outcome")
         if outcome and outcome != "ALL":
@@ -1115,11 +1290,351 @@ def create_app(overrides=None):
 
         return (" WHERE " + " AND ".join(w)) if w else "", p
 
+    def compute_call_analytics(db, where, p, today_str, query_params):
+        tot_row = db.execute(
+            f"SELECT COUNT(f.id) AS total_contacts, "
+            f"COUNT(DISTINCT c.phone) AS unique_phones, "
+            f"COUNT(DISTINCT c.id) AS unique_customers, "
+            f"SUM(CASE WHEN f.method != 'WhatsApp' OR f.method IS NULL THEN 1 ELSE 0 END) AS phone_calls, "
+            f"SUM(CASE WHEN f.outcome = 'Answered' THEN 1 ELSE 0 END) AS answered_calls, "
+            f"SUM(CASE WHEN f.method = 'WhatsApp' OR f.outcome = 'WhatsApp' THEN 1 ELSE 0 END) AS whatsapp_contacts, "
+            f"SUM(CASE WHEN (f.feedback IS NOT NULL AND f.feedback <> '') OR (f.issue IS NOT NULL AND f.issue <> '') THEN 1 ELSE 0 END) AS feedback_count "
+            f"FROM followups f "
+            f"JOIN customers c ON c.id=f.customer_id "
+            f"LEFT JOIN users u ON u.id=f.user_id{where}",
+            list(p)
+        ).fetchone()
+
+        total_contacts = (tot_row["total_contacts"] if tot_row else 0) or 0
+        unique_customers = (tot_row["unique_customers"] if tot_row else 0) or 0
+        unique_phones = (tot_row["unique_phones"] if tot_row else 0) or unique_customers
+        phone_calls = (tot_row["phone_calls"] if tot_row else 0) or 0
+        answered_calls = (tot_row["answered_calls"] if tot_row else 0) or 0
+        whatsapp_contacts = (tot_row["whatsapp_contacts"] if tot_row else 0) or 0
+        feedback_count = (tot_row["feedback_count"] if tot_row else 0) or 0
+
+        user_id_param = query_params.get("user_id")
+        staff_name = "All Staff"
+        if user_id_param and user_id_param not in ("all", ""):
+            try:
+                st_u = db.execute("SELECT name FROM users WHERE id=?", (int(user_id_param),)).fetchone()
+                if st_u and st_u["name"]:
+                    staff_name = st_u["name"]
+            except Exception:
+                pass
+
+        start_p = query_params.get("start_date")
+        end_p = query_params.get("end_date")
+        period_str = "All Time"
+        try:
+            if start_p and end_p:
+                d1 = datetime.strptime(start_p[:10], "%Y-%m-%d").strftime("%d %b %Y")
+                d2 = datetime.strptime(end_p[:10], "%Y-%m-%d").strftime("%d %b %Y")
+                period_str = f"{d1} – {d2}" if d1 != d2 else d1
+            elif start_p:
+                d_str = datetime.strptime(start_p[:10], "%Y-%m-%d").strftime("%d %b %Y")
+                period_str = f"From {d_str}"
+            elif end_p:
+                d_str = datetime.strptime(end_p[:10], "%Y-%m-%d").strftime("%d %b %Y")
+                period_str = f"Up to {d_str}"
+            else:
+                date_range_row = db.execute(
+                    f"SELECT MIN(f.contact_date) AS min_d, MAX(f.contact_date) AS max_d "
+                    f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where}",
+                    list(p)
+                ).fetchone()
+                if date_range_row and date_range_row["min_d"] and date_range_row["max_d"]:
+                    d1 = datetime.strptime(str(date_range_row["min_d"])[:10], "%Y-%m-%d").strftime("%d %b %Y")
+                    d2 = datetime.strptime(str(date_range_row["max_d"])[:10], "%Y-%m-%d").strftime("%d %b %Y")
+                    period_str = f"{d1} – {d2}" if d1 != d2 else d1
+        except Exception:
+            pass
+
+        report_date_str = today().strftime("%d %B %Y")
+
+        outcome_rows = db.execute(
+            f"SELECT COALESCE(f.outcome, 'Unspecified') AS outcome, COUNT(*) AS count "
+            f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where} "
+            f"GROUP BY f.outcome ORDER BY COUNT(*) DESC",
+            list(p)
+        ).fetchall()
+        outcomes = []
+        for r in outcome_rows:
+            cnt = r["count"]
+            pct = round((cnt / total_contacts * 100), 1) if total_contacts > 0 else 0
+            outcomes.append({"name": r["outcome"], "count": cnt, "percent": pct})
+
+        cust_status_rows = db.execute(
+            f"SELECT c.status, COUNT(DISTINCT c.id) AS count "
+            f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where} "
+            f"GROUP BY c.status ORDER BY COUNT(DISTINCT c.id) DESC",
+            list(p)
+        ).fetchall()
+        customer_statuses = []
+        tot_contacted_custs = sum(r["count"] for r in cust_status_rows) or 1
+        for r in cust_status_rows:
+            cnt = r["count"]
+            pct = round((cnt / tot_contacted_custs * 100), 1)
+            customer_statuses.append({"status": r["status"] or "New", "count": cnt, "percent": pct})
+
+        past_due_row = db.execute(
+            f"SELECT "
+            f"COUNT(DISTINCT CASE WHEN c.next_followup_date < ? AND c.status NOT IN ('Closed', 'Converted to Paid') THEN c.id ELSE NULL END) AS past_due, "
+            f"COUNT(DISTINCT CASE WHEN c.next_followup_date >= ? THEN c.id ELSE NULL END) AS upcoming "
+            f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where}",
+            [today_str, today_str] + list(p)
+        ).fetchone()
+        past_due_count = (past_due_row["past_due"] if past_due_row else 0) or 0
+        upcoming_count = (past_due_row["upcoming"] if past_due_row else 0) or 0
+
+        cust_freq_rows = db.execute(
+            f"SELECT c.id, c.phone, c.customer_name, c.business_name, c.status, COUNT(f.id) AS contact_count, MAX(f.contact_date) AS last_contact "
+            f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where} "
+            f"GROUP BY c.id, c.phone, c.customer_name, c.business_name, c.status "
+            f"ORDER BY COUNT(f.id) DESC, MAX(f.contact_date) DESC",
+            list(p)
+        ).fetchall()
+
+        contacted_once = sum(1 for r in cust_freq_rows if r["contact_count"] == 1)
+        contacted_twice = sum(1 for r in cust_freq_rows if r["contact_count"] == 2)
+        contacted_3_plus = sum(1 for r in cust_freq_rows if r["contact_count"] >= 3)
+        repeat_customers_list = [
+            {
+                "id": r["id"],
+                "phone": r["phone"] or "—",
+                "customer_name": r["customer_name"] or r["business_name"] or "Customer",
+                "contact_count": r["contact_count"],
+                "status": r["status"] or "Contacted",
+                "last_contact": r["last_contact"]
+            }
+            for r in cust_freq_rows if r["contact_count"] >= 2
+        ]
+        repeat_customers_count = len(repeat_customers_list)
+
+        daily_rows = db.execute(
+            f"SELECT f.contact_date, COUNT(f.id) AS count "
+            f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where} "
+            f"GROUP BY f.contact_date ORDER BY f.contact_date ASC",
+            list(p)
+        ).fetchall()
+        daily_volume = []
+        for r in daily_rows[-14:]:
+            c_date = str(r["contact_date"] or "")
+            label = c_date
+            try:
+                d_obj = datetime.strptime(c_date[:10], "%Y-%m-%d")
+                label = d_obj.strftime("%d %b").lstrip("0")
+            except Exception:
+                pass
+            daily_volume.append({"date": c_date, "label": label, "count": r["count"]})
+
+        fb_where = (where + " AND " if where else " WHERE ") + "((f.feedback IS NOT NULL AND f.feedback <> '') OR (f.issue IS NOT NULL AND f.issue <> ''))"
+        feedback_rows = db.execute(
+            f"SELECT f.id, f.customer_id, f.feedback, f.issue, f.outcome, c.customer_name, c.phone, c.status "
+            f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{fb_where}",
+            list(p)
+        ).fetchall()
+
+        sentiment_counts = {"Positive": 0, "Neutral": 0, "Concerns": 0, "Negative": 0}
+        theme_counts = {
+            "Software looks good / Easy to use": 0,
+            "Need more features / Customization": 0,
+            "Pricing inquiry / Plan details": 0,
+            "Requested a demo / Trial": 0,
+            "Need assistance / Support": 0,
+            "Busy / Requested callback later": 0,
+            "Discussing with partner / Decision pending": 0,
+            "Using other software / Not interested": 0
+        }
+
+        positive_words = ["good", "great", "nice", "easy", "satisfied", "interested", "super", "useful", "excellent", "working fine", "like", "love", "happy", "smooth", "best", "convenient", "comfortable", "paid", "convert", "helpful", "fine", "ok"]
+        concerns_words = ["pricing", "price", "expensive", "cost", "discount", "offer", "feature", "customization", "customize", "need more", "missing", "demo", "trial", "training", "doubt", "explain", "how to", "report", "gst", "printer", "thermal", "tax", "integration", "tally", "bill", "invoice", "pos"]
+        negative_words = ["not interested", "bad", "difficult", "stopped", "competitor", "switch", "closed", "not using", "issue", "bug", "error", "unhappy", "problem", "dislike", "reject", "refused", "no need", "waste", "poor", "hate", "uninstalled"]
+        neutral_words = ["call later", "follow up", "will discuss", "busy", "check later", "callback", "ring", "no response", "send details", "whatsapp", "quotation", "price list", "reviewing", "travelling", "out of station", "testing", "decision pending", "discussing with owner"]
+
+        for fb_row in feedback_rows:
+            text = ((fb_row["feedback"] or "") + " " + (fb_row["issue"] or "")).strip().lower()
+            if not text:
+                continue
+
+            has_pos = any(w in text for w in positive_words)
+            has_neg = any(w in text for w in negative_words)
+            has_con = any(w in text for w in concerns_words)
+            has_neu = any(w in text for w in neutral_words)
+
+            if has_neg:
+                sentiment_counts["Negative"] += 1
+            elif has_con:
+                sentiment_counts["Concerns"] += 1
+            elif has_pos:
+                sentiment_counts["Positive"] += 1
+            elif has_neu:
+                sentiment_counts["Neutral"] += 1
+            else:
+                sentiment_counts["Neutral"] += 1
+
+            if any(w in text for w in ["easy", "good", "satisfied", "nice", "super", "useful", "excellent", "working fine", "simple"]):
+                theme_counts["Software looks good / Easy to use"] += 1
+            if any(w in text for w in ["feature", "customization", "customize", "missing", "report", "printer", "thermal", "gst", "tally"]):
+                theme_counts["Need more features / Customization"] += 1
+            if any(w in text for w in ["pricing", "price", "cost", "expensive", "discount", "offer", "plan"]):
+                theme_counts["Pricing inquiry / Plan details"] += 1
+            if any(w in text for w in ["demo", "trial", "training", "explain", "walkthrough", "video"]):
+                theme_counts["Requested a demo / Trial"] += 1
+            if any(w in text for w in ["support", "assistance", "help", "doubt", "setup", "error", "issue", "bug"]):
+                theme_counts["Need assistance / Support"] += 1
+            if any(w in text for w in ["busy", "call later", "callback", "travelling", "after"]):
+                theme_counts["Busy / Requested callback later"] += 1
+            if any(w in text for w in ["partner", "discuss", "owner", "decide", "thinking"]):
+                theme_counts["Discussing with partner / Decision pending"] += 1
+            if any(w in text for w in ["not interested", "other", "competitor", "switch", "no need", "stopped"]):
+                theme_counts["Using other software / Not interested"] += 1
+
+        total_fb_classified = sum(sentiment_counts.values())
+        if total_fb_classified == 0:
+            sentiment_counts = {"Positive": 0, "Neutral": 0, "Concerns": 0, "Negative": 0}
+            total_fb_classified = 1
+            theme_counts = {}
+
+        sentiment_breakdown = [
+            {"name": "Positive", "count": sentiment_counts["Positive"], "percent": round(sentiment_counts["Positive"] / total_fb_classified * 100, 1), "icon": "😊", "color": "#10b981"},
+            {"name": "Neutral", "count": sentiment_counts["Neutral"], "percent": round(sentiment_counts["Neutral"] / total_fb_classified * 100, 1), "icon": "😐", "color": "#3b82f6"},
+            {"name": "Concerns", "count": sentiment_counts["Concerns"], "percent": round(sentiment_counts["Concerns"] / total_fb_classified * 100, 1), "icon": "🤔", "color": "#f59e0b"},
+            {"name": "Negative", "count": sentiment_counts["Negative"], "percent": round(sentiment_counts["Negative"] / total_fb_classified * 100, 1), "icon": "😞", "color": "#ef4444"},
+        ]
+
+        sorted_themes = sorted(
+            [{"theme": k, "count": v} for k, v in theme_counts.items() if v > 0],
+            key=lambda x: x["count"],
+            reverse=True
+        )
+        if not sorted_themes:
+            if total_contacts > 0:
+                sorted_themes = [{"theme": "Calls logged (no detailed feedback text)", "count": total_contacts}]
+            else:
+                sorted_themes = [{"theme": "No calls logged for this selection", "count": 0}]
+        top_themes = sorted_themes[:5]
+
+        word_cloud_tags = [
+            {"text": "Easy to Use", "color": "#10b981", "bg": "#dcfce7", "count": theme_counts.get("Software looks good / Easy to use", 0)},
+            {"text": "Good Product", "color": "#8b5cf6", "bg": "#ede9fe", "count": sentiment_counts["Positive"]},
+            {"text": "More Features", "color": "#2563eb", "bg": "#dbeafe", "count": theme_counts.get("Need more features / Customization", 0)},
+            {"text": "Pricing", "color": "#b45309", "bg": "#fef3c7", "count": theme_counts.get("Pricing inquiry / Plan details", 0)},
+            {"text": "Demo / Trial", "color": "#ec4899", "bg": "#fce7f3", "count": theme_counts.get("Requested a demo / Trial", 0)},
+            {"text": "Customization", "color": "#06b6d4", "bg": "#cffafe", "count": theme_counts.get("Need more features / Customization", 0)},
+            {"text": "Support", "color": "#7c3aed", "bg": "#ede9fe", "count": theme_counts.get("Need assistance / Support", 0)},
+            {"text": "Feature Request", "color": "#0d9488", "bg": "#ccfbf1", "count": max(0, theme_counts.get("Need more features / Customization", 0))}
+        ]
+
+        if total_contacts > 0 and any(v > 0 for v in theme_counts.values()):
+            most_common_theme = top_themes[0]["theme"]
+            most_common_count = top_themes[0]["count"]
+            most_common_quote = "Software looks good and easy to use." if "Easy to use" in most_common_theme else most_common_theme
+        elif total_contacts > 0:
+            most_common_theme = "Customer follow-ups"
+            most_common_count = total_contacts
+            most_common_quote = "Customer calls completed for this period."
+        else:
+            most_common_theme = "No calls logged"
+            most_common_count = 0
+            most_common_quote = "No customer calls found for this selection."
+
+        answer_rate = round(answered_calls / phone_calls * 100, 1) if phone_calls > 0 else 0
+        pos_pct = round(sentiment_counts["Positive"] / total_fb_classified * 100, 1) if total_contacts > 0 else 0
+
+        status_parts = [str(cs.get("count", 0)) + " " + str(cs.get("status", "")) for cs in customer_statuses[:3]]
+        status_summary_str = ", ".join(status_parts) if status_parts else "Active"
+
+        if total_contacts > 0:
+            key_takeaways = [
+                f"{unique_customers} unique customers were contacted.",
+                f"{repeat_customers_count} customers were followed up twice or more.",
+                f"Call answer rate is {answer_rate}% ({answered_calls} out of {phone_calls} calls).",
+                f"Latest status: {status_summary_str}.",
+                f"{past_due_count} past-due follow-ups need immediate attention.",
+                f"Major feedback: {most_common_quote} ({pos_pct}% positive)."
+            ]
+            action_plan = [
+                f"Prioritize the {past_due_count} past-due follow-ups immediately.",
+                "Follow up with customers who requested more features & demos.",
+                "Share pricing and plan details with interested customers.",
+                "Convert positive feedback into confirmed software users."
+            ]
+        else:
+            key_takeaways = [
+                "No call records logged for this staff member in this date range.",
+                "Select 'All Staff' or another staff member from the dropdown above.",
+                "Or adjust the date range to view earlier calling activity."
+            ]
+            action_plan = [
+                "Select a caller who logged calls during this period.",
+                "Ensure call outcomes and follow-up notes are saved correctly."
+            ]
+
+        overall_summary = {
+            "call_answer_rate": f"{answer_rate}%",
+            "customers_contacted": unique_customers,
+            "repeated_contacts": repeat_customers_count,
+            "positive_feedback": f"{pos_pct}%"
+        }
+
+        close_reason_rows = db.execute(
+            f"SELECT MIN(f.issue) AS keyword, COUNT(*) AS count "
+            f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id"
+            f"{(where + ' AND ' if where else ' WHERE ')}f.issue_type = 'Close Reason' AND f.issue IS NOT NULL AND TRIM(f.issue) <> '' "
+            f"GROUP BY LOWER(TRIM(f.issue)) ORDER BY COUNT(*) DESC",
+            list(p)
+        ).fetchall()
+        close_reasons = [{"keyword": r["keyword"], "count": r["count"]} for r in close_reason_rows]
+
+        return {
+            "metadata": {
+                "staff_name": staff_name,
+                "reporting_period": period_str,
+                "report_date": report_date_str
+            },
+            "kpis": {
+                "total_contacts": total_contacts,
+                "unique_phones": unique_phones,
+                "unique_customers": unique_customers,
+                "repeat_customers": repeat_customers_count,
+                "phone_calls": phone_calls,
+                "answered_calls": answered_calls,
+                "whatsapp_contacts": whatsapp_contacts,
+                "feedback_count": len(feedback_rows) if len(feedback_rows) > 0 else total_fb_classified
+            },
+            "outcomes": outcomes,
+            "customer_statuses": customer_statuses,
+            "followup_status": {
+                "past_due": past_due_count,
+                "upcoming": upcoming_count
+            },
+            "daily_volume": daily_volume,
+            "contact_frequency": {
+                "once": contacted_once,
+                "twice": contacted_twice,
+                "three_plus": contacted_3_plus
+            },
+            "repeat_customers": repeat_customers_list[:16],
+            "feedback_analysis": {
+                "total_feedbacks": len(feedback_rows) if len(feedback_rows) > 0 else total_fb_classified,
+                "sentiment_breakdown": sentiment_breakdown,
+                "top_themes": top_themes,
+                "word_cloud": word_cloud_tags,
+                "most_common_quote": most_common_quote,
+                "most_common_count": most_common_count,
+                "close_reasons": close_reasons
+            },
+            "key_takeaways": key_takeaways,
+            "action_plan": action_plan,
+            "overall_summary": overall_summary
+        }
+
     @app.get("/api/call-reports")
     def call_reports(request: Request, u=Depends(current_user), db=Depends(get_db)):
         where, p = build_call_filters(request.query_params, u)
 
-        total = db.execute(f"SELECT COUNT(*) FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where}", p).fetchone()[0]
+        total = db.execute(f"SELECT COUNT(*) FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where}", list(p)).fetchone()[0]
 
         limit = min(500, max(1, int(request.query_params.get("limit", "200"))))
         offset = max(0, int(request.query_params.get("offset", "0")))
@@ -1132,7 +1647,7 @@ def create_app(overrides=None):
             f"JOIN customers c ON c.id=f.customer_id "
             f"LEFT JOIN users u ON u.id=f.user_id{where} "
             f"ORDER BY f.contact_date DESC, f.id DESC LIMIT ? OFFSET ?",
-            p + [limit, offset]
+            list(p) + [limit, offset]
         ).fetchall()
 
         stats_row = db.execute(
@@ -1142,7 +1657,7 @@ def create_app(overrides=None):
             f"COALESCE(SUM(CASE WHEN f.next_followup_date IS NOT NULL AND f.next_followup_date <> '' THEN 1 ELSE 0 END), 0) AS scheduled_followups, "
             f"COALESCE(COUNT(DISTINCT CASE WHEN c.status='Converted to Paid' THEN c.id ELSE NULL END), 0) AS conversions "
             f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where}",
-            p
+            list(p)
         ).fetchone()
 
         tot_calls = stats_row["total_calls"]
@@ -1152,8 +1667,8 @@ def create_app(overrides=None):
         outcome_rows = db.execute(
             f"SELECT f.outcome, COUNT(*) AS count "
             f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where} "
-            f"GROUP BY f.outcome ORDER BY count DESC",
-            p
+            f"GROUP BY f.outcome ORDER BY COUNT(*) DESC",
+            list(p)
         ).fetchall()
 
         staff_summary_rows = db.execute(
@@ -1161,9 +1676,11 @@ def create_app(overrides=None):
             f"COALESCE(SUM(f.duration_seconds), 0) AS total_seconds, "
             f"SUM(CASE WHEN f.outcome='Answered' THEN 1 ELSE 0 END) AS answered_count "
             f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where} "
-            f"GROUP BY u.id ORDER BY calls_count DESC, total_seconds DESC",
-            p
+            f"GROUP BY u.id, u.name ORDER BY calls_count DESC, total_seconds DESC",
+            list(p)
         ).fetchall()
+
+        analytics_data = compute_call_analytics(db, where, p, str(today()), request.query_params)
 
         return {
             "total": total,
@@ -1177,7 +1694,8 @@ def create_app(overrides=None):
                 "conversions": stats_row["conversions"],
             },
             "outcomes": {r["outcome"] or "Unspecified": r["count"] for r in outcome_rows},
-            "staff_summary": [dict(r) for r in staff_summary_rows]
+            "staff_summary": [dict(r) for r in staff_summary_rows],
+            "analytics": analytics_data
         }
 
     @app.get("/api/call-reports/export")
@@ -1232,6 +1750,872 @@ def create_app(overrides=None):
         fmt = "csv" if request.query_params.get("format") == "csv" else "xlsx"
         date_str = today().isoformat()
         return table_response(headers, data, fmt, f"calls-report-{date_str}", phone_cols=(5,))
+
+    # ---------- expired follow-up reports dashboard ----------
+    def build_expiry_call_filters(a, u):
+        w, p = [], []
+
+        period = a.get("expiry_period") or "all"
+        today_date = today()
+        start_this_week = today_date - timedelta(days=today_date.weekday())
+        end_this_week = start_this_week + timedelta(days=6)
+        start_last_week = start_this_week - timedelta(days=7)
+        end_last_week = start_this_week - timedelta(days=1)
+
+        if period == "this_week":
+            w.append("c.trial_end_date IS NOT NULL AND c.trial_end_date >= ? AND c.trial_end_date <= ?")
+            p += [start_this_week.isoformat(), end_this_week.isoformat()]
+        elif period == "last_week":
+            w.append("c.trial_end_date IS NOT NULL AND c.trial_end_date >= ? AND c.trial_end_date <= ?")
+            p += [start_last_week.isoformat(), end_last_week.isoformat()]
+        else:
+            w.append("((c.trial_end_date IS NOT NULL AND c.trial_end_date <= ?) OR c.status='Expired' OR c.status='Converted to Paid')")
+            p.append(today_date.isoformat())
+
+        add_date_range(w, p, "f.contact_date", a.get("start_date"), a.get("end_date"))
+
+        target_uid = a.get("user_id")
+        if target_uid and target_uid.isdigit():
+            w.append("f.user_id = ?")
+            p.append(int(target_uid))
+        elif target_uid == "my":
+            w.append("f.user_id = ?")
+            p.append(u["id"])
+        elif u["role"] != "admin" and not target_uid:
+            w.append("f.user_id = ?")
+            p.append(u["id"])
+
+        outcome = a.get("outcome")
+        if outcome and outcome != "all":
+            w.append("f.outcome = ?")
+            p.append(outcome)
+
+        status = a.get("customer_status")
+        if status and status != "all":
+            w.append("c.status = ?")
+            p.append(status)
+
+        q = (a.get("q") or "").strip()[:100]
+        if q:
+            like = f"%{esc(q)}%"
+            clause = ("c.business_name LIKE ? ESCAPE '\\' OR c.customer_name LIKE ? ESCAPE '\\' OR "
+                      "u.name LIKE ? ESCAPE '\\' OR f.feedback LIKE ? ESCAPE '\\' OR f.issue LIKE ? ESCAPE '\\' OR "
+                      "f.next_action LIKE ? ESCAPE '\\'")
+            p += [like, like, like, like, like, like]
+            digits = re.sub(r"\D", "", q)
+            if len(digits) >= 3:
+                clause += " OR c.phone LIKE ?"
+                p.append(f"%{digits}%")
+            w.append(f"({clause})")
+
+        return (" WHERE " + " AND ".join(w)) if w else "", p
+
+    @app.get("/api/expiry-reports")
+    def expiry_reports(request: Request, u=Depends(current_user), db=Depends(get_db)):
+        try:
+            where, p = build_expiry_call_filters(request.query_params, u)
+
+            total = db.execute(f"SELECT COUNT(*) FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where}", list(p)).fetchone()[0]
+
+            limit = min(500, max(1, int(request.query_params.get("limit", "100"))))
+            offset = max(0, int(request.query_params.get("offset", "0")))
+
+            rows = db.execute(
+                f"SELECT f.id, f.customer_id, f.contact_date, f.method, f.outcome, f.feedback, "
+                f"f.issue_type, f.issue, f.next_action, f.next_followup_date, f.duration_seconds, "
+                f"f.created_at, f.user_id, u.name AS staff, c.business_name, c.customer_name, c.phone, "
+                f"c.status AS customer_status, c.trial_end_date, c.subscription_type "
+                f"FROM followups f "
+                f"JOIN customers c ON c.id=f.customer_id "
+                f"LEFT JOIN users u ON u.id=f.user_id{where} "
+                f"ORDER BY f.contact_date DESC, f.id DESC LIMIT {limit} OFFSET {offset}",
+                list(p)
+            ).fetchall()
+
+            stats_row = db.execute(
+                f"SELECT COUNT(*) AS total_calls, "
+                f"COUNT(DISTINCT f.customer_id) AS distinct_customers_contacted, "
+                f"COALESCE(SUM(f.duration_seconds), 0) AS total_duration, "
+                f"COALESCE(SUM(CASE WHEN f.outcome='Answered' THEN 1 ELSE 0 END), 0) AS answered_calls, "
+                f"COALESCE(SUM(CASE WHEN f.next_followup_date IS NOT NULL AND f.next_followup_date <> '' THEN 1 ELSE 0 END), 0) AS scheduled_followups, "
+                f"COALESCE(COUNT(DISTINCT CASE WHEN c.status='Converted to Paid' OR c.paid=1 THEN c.id ELSE NULL END), 0) AS conversions "
+                f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where}",
+                list(p)
+            ).fetchone()
+
+            tot_calls = stats_row["total_calls"]
+            tot_dur = stats_row["total_duration"]
+            avg_dur = (tot_dur // tot_calls) if tot_calls > 0 else 0
+            ans_calls = stats_row["answered_calls"]
+            ans_rate = round((ans_calls / tot_calls * 100), 1) if tot_calls > 0 else 0
+            conversions = stats_row["conversions"]
+            contacted_custs = stats_row["distinct_customers_contacted"]
+            conv_rate = round((conversions / contacted_custs * 100), 1) if contacted_custs > 0 else 0
+
+            outcome_rows = db.execute(
+                f"SELECT f.outcome, COUNT(*) AS count "
+                f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where} "
+                f"GROUP BY f.outcome ORDER BY COUNT(*) DESC",
+                list(p)
+            ).fetchall()
+
+            status_rows = db.execute(
+                f"SELECT c.status, COUNT(DISTINCT c.id) AS count "
+                f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where} "
+                f"GROUP BY c.status ORDER BY COUNT(DISTINCT c.id) DESC",
+                list(p)
+            ).fetchall()
+
+            staff_summary_rows = db.execute(
+                f"SELECT u.id, COALESCE(u.name, 'Unassigned') AS name, COUNT(f.id) AS calls_count, "
+                f"COUNT(DISTINCT f.customer_id) AS customers_count, "
+                f"COALESCE(SUM(f.duration_seconds), 0) AS total_seconds, "
+                f"SUM(CASE WHEN f.outcome='Answered' THEN 1 ELSE 0 END) AS answered_count, "
+                f"COUNT(DISTINCT CASE WHEN c.status='Converted to Paid' OR c.paid=1 THEN c.id ELSE NULL END) AS conversions "
+                f"FROM followups f JOIN customers c ON c.id=f.customer_id LEFT JOIN users u ON u.id=f.user_id{where} "
+                f"GROUP BY u.id, u.name ORDER BY calls_count DESC, total_seconds DESC",
+                list(p)
+            ).fetchall()
+
+            td = today().isoformat()
+            total_expired_pool = db.execute("SELECT COUNT(*) FROM customers WHERE (trial_end_date IS NOT NULL AND trial_end_date <= ?) OR status='Expired'", (td,)).fetchone()[0]
+            contacted_pool = db.execute("SELECT COUNT(DISTINCT customer_id) FROM followups WHERE customer_id IN (SELECT id FROM customers WHERE (trial_end_date IS NOT NULL AND trial_end_date <= ?) OR status='Expired')", (td,)).fetchone()[0]
+            uncontacted_pool = max(0, total_expired_pool - contacted_pool)
+
+            analytics = compute_call_analytics(db, where, p, str(today()), request.query_params)
+            analytics["stats"] = {
+                "total_calls": tot_calls,
+                "distinct_customers_contacted": contacted_custs,
+                "total_duration_seconds": tot_dur,
+                "avg_duration_seconds": avg_dur,
+                "answered_calls": ans_calls,
+                "answered_rate": ans_rate,
+                "scheduled_followups": stats_row["scheduled_followups"],
+                "conversions": conversions,
+                "conversion_rate": conv_rate,
+                "total_expired_pool": total_expired_pool,
+                "contacted_pool": contacted_pool,
+                "uncontacted_pool": uncontacted_pool
+            }
+            if "kpis" in analytics:
+                analytics["kpis"]["conversions"] = conversions
+                analytics["kpis"]["conversion_rate"] = conv_rate
+                analytics["kpis"]["total_expired_pool"] = total_expired_pool
+                analytics["kpis"]["contacted_pool"] = contacted_pool
+                analytics["kpis"]["uncontacted_pool"] = uncontacted_pool
+
+            return {
+                "total": total,
+                "items": [dict(r) for r in rows],
+                "stats": {
+                    "total_calls": tot_calls,
+                    "distinct_customers_contacted": contacted_custs,
+                    "total_duration_seconds": tot_dur,
+                    "avg_duration_seconds": avg_dur,
+                    "answered_calls": ans_calls,
+                    "answered_rate": ans_rate,
+                    "scheduled_followups": stats_row["scheduled_followups"],
+                    "conversions": conversions,
+                    "conversion_rate": conv_rate,
+                    "total_expired_pool": total_expired_pool,
+                    "contacted_pool": contacted_pool,
+                    "uncontacted_pool": uncontacted_pool
+                },
+                "outcomes": {r["outcome"] or "Unspecified": r["count"] for r in outcome_rows},
+                "customer_statuses": {r["status"] or "Unspecified": r["count"] for r in status_rows},
+                "staff_summary": [dict(r) for r in staff_summary_rows],
+                "analytics": analytics
+            }
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            raise HTTPException(500, f"Expiry reports error: {str(e)}")
+
+    @app.get("/api/expiry-reports/export")
+    def export_expiry_reports(request: Request, u=Depends(current_user), db=Depends(get_db)):
+        where, p = build_expiry_call_filters(request.query_params, u)
+        rows = db.execute(
+            f"SELECT f.contact_date, f.created_at, u.name AS staff, c.business_name, c.customer_name, c.phone, "
+            f"c.trial_end_date, c.subscription_type, f.method, f.outcome, f.duration_seconds, f.feedback, "
+            f"f.issue_type, f.issue, f.next_action, f.next_followup_date, c.status AS customer_status "
+            f"FROM followups f "
+            f"JOIN customers c ON c.id=f.customer_id "
+            f"LEFT JOIN users u ON u.id=f.user_id{where} "
+            f"ORDER BY f.contact_date DESC, f.id DESC",
+            p
+        ).fetchall()
+
+        def fmt_dur(sec):
+            if not sec or sec <= 0:
+                return "0s"
+            m, s = divmod(int(sec), 60)
+            h, m = divmod(m, 60)
+            if h > 0:
+                return f"{h}h {m}m {s}s"
+            return f"{m}m {s}s" if m > 0 else f"{s}s"
+
+        headers = [
+            "Contact Date", "Logged Time", "Staff / Caller", "Business Name", "Customer Name",
+            "Phone Number", "Trial / Expiry End Date", "Subscription Plan", "Contact Method",
+            "Outcome", "Duration (Formatted)", "Duration (Seconds)", "Feedback / Discussion",
+            "Issue Type", "Issue Details", "Next Action", "Next Follow-up Date", "Current Customer Status"
+        ]
+        data = [
+            [
+                r["contact_date"],
+                r["created_at"],
+                r["staff"] or "—",
+                r["business_name"] or "—",
+                r["customer_name"] or "—",
+                r["phone"] or "—",
+                r["trial_end_date"] or "—",
+                r["subscription_type"] or "—",
+                r["method"] or "—",
+                r["outcome"] or "—",
+                fmt_dur(r["duration_seconds"]),
+                r["duration_seconds"] or 0,
+                r["feedback"] or "",
+                r["issue_type"] or "",
+                r["issue"] or "",
+                r["next_action"] or "",
+                r["next_followup_date"] or "",
+                r["customer_status"] or ""
+            ]
+            for r in rows
+        ]
+        fmt = "csv" if request.query_params.get("format") == "csv" else "xlsx"
+        date_str = today().isoformat()
+        return table_response(headers, data, fmt, f"expired-followup-report-{date_str}", phone_cols=(5,))
+
+    # ---------- installs report ----------
+    def build_installs_filters(a, current_user_obj):
+        w, p = [], []
+
+        today_date = today()
+        start_of_month = today_date.replace(day=1).isoformat()
+        today_str = today_date.isoformat()
+
+        start_date = (a.get("start_date") or "").strip()
+        end_date = (a.get("end_date") or "").strip()
+
+        if not start_date and not end_date and a.get("all_time") != "1":
+            start_date = start_of_month
+            end_date = today_str
+
+        add_date_range(w, p, "COALESCE(NULLIF(c.signup_date, ''), c.created_at)", start_date, end_date)
+
+        user_param = str(a.get("user_id") or a.get("assigned_to") or "").strip()
+        if user_param and user_param != "all" and user_param.isdigit():
+            w.append("(c.assigned_to = ? OR EXISTS (SELECT 1 FROM followups f_u WHERE f_u.customer_id = c.id AND f_u.user_id = ?))")
+            p += [int(user_param), int(user_param)]
+        elif user_param == "my":
+            w.append("(c.assigned_to = ? OR EXISTS (SELECT 1 FROM followups f_u WHERE f_u.customer_id = c.id AND f_u.user_id = ?))")
+            p += [current_user_obj["id"], current_user_obj["id"]]
+
+        tab = (a.get("tab") or "all").lower()
+        if tab == "contacted":
+            w.append("(c.status NOT IN ('Not Contacted', 'New', 'Closed') OR EXISTS (SELECT 1 FROM followups f_c WHERE f_c.customer_id = c.id)) AND c.status <> 'Closed'")
+        elif tab == "pending":
+            w.append("(c.next_followup_date IS NOT NULL AND c.next_followup_date <> '' AND c.next_followup_date >= ? AND c.status NOT IN ('Converted to Paid', 'Closed', 'Not Interested'))")
+            p.append(today_str)
+        elif tab == "overdue":
+            w.append("(c.next_followup_date IS NOT NULL AND c.next_followup_date <> '' AND c.next_followup_date < ? AND c.status NOT IN ('Converted to Paid', 'Closed', 'Not Interested'))")
+            p.append(today_str)
+        elif tab == "expired":
+            w.append("(((c.trial_end_date IS NOT NULL AND c.trial_end_date <> '' AND c.trial_end_date < ?) OR c.status = 'Expired')) AND c.status <> 'Closed'")
+            p.append(today_str)
+        elif tab == "converted":
+            w.append("(c.status = 'Converted to Paid' OR c.subscription_type = 'Paid')")
+        elif tab == "closed":
+            w.append("c.status = 'Closed'")
+
+        q = (a.get("q") or "").strip()[:100]
+        if q:
+            like = f"%{esc(q)}%"
+            clause = ("c.business_name LIKE ? ESCAPE '\\' OR c.customer_name LIKE ? ESCAPE '\\' OR "
+                      "c.city LIKE ? ESCAPE '\\' OR c.plan_name LIKE ? ESCAPE '\\' OR c.feedback LIKE ? ESCAPE '\\'")
+            p += [like, like, like, like, like]
+            digits = re.sub(r"\D", "", q)
+            if len(digits) >= 3:
+                clause += " OR c.phone LIKE ?"
+                p.append(f"%{digits}%")
+            w.append(f"({clause})")
+
+        where_clause = (" WHERE " + " AND ".join(w)) if w else ""
+        return where_clause, p, start_date, end_date
+
+    @app.get("/api/installs-report")
+    def installs_report(request: Request, u=Depends(current_user), db=Depends(get_db)):
+        try:
+            a = request.query_params
+            today_date = today()
+            today_str = today_date.isoformat()
+
+            where_clause, p, start_date, end_date = build_installs_filters(a, u)
+
+            base_w, base_p = [], []
+            add_date_range(base_w, base_p, "COALESCE(NULLIF(c.signup_date, ''), c.created_at)", start_date, end_date)
+            user_param = str(a.get("user_id") or a.get("assigned_to") or "").strip()
+            if user_param and user_param != "all" and user_param.isdigit():
+                base_w.append("(c.assigned_to = ? OR EXISTS (SELECT 1 FROM followups f_u WHERE f_u.customer_id = c.id AND f_u.user_id = ?))")
+                base_p += [int(user_param), int(user_param)]
+            elif user_param == "my":
+                base_w.append("(c.assigned_to = ? OR EXISTS (SELECT 1 FROM followups f_u WHERE f_u.customer_id = c.id AND f_u.user_id = ?))")
+                base_p += [u["id"], u["id"]]
+
+            base_where = (" WHERE " + " AND ".join(base_w)) if base_w else ""
+
+            stats_query = f"""
+                SELECT
+                    COUNT(*) AS total_installs,
+                    SUM(CASE WHEN c.status NOT IN ('Not Contacted', 'New') OR fc.cust_id IS NOT NULL THEN 1 ELSE 0 END) AS contacted_installs,
+                    SUM(CASE WHEN c.next_followup_date IS NOT NULL AND c.next_followup_date <> '' AND c.next_followup_date >= ? AND c.status NOT IN ('Converted to Paid', 'Closed', 'Not Interested') THEN 1 ELSE 0 END) AS pending_followups,
+                    SUM(CASE WHEN c.next_followup_date IS NOT NULL AND c.next_followup_date <> '' AND c.next_followup_date < ? AND c.status NOT IN ('Converted to Paid', 'Closed', 'Not Interested') THEN 1 ELSE 0 END) AS overdue_followups,
+                    SUM(CASE WHEN c.status = 'Converted to Paid' OR c.subscription_type = 'Paid' THEN 1 ELSE 0 END) AS converted_to_paid,
+                    SUM(CASE WHEN c.status = 'Closed' THEN 1 ELSE 0 END) AS closed_count,
+                    SUM(CASE WHEN (c.trial_end_date IS NOT NULL AND c.trial_end_date <> '' AND c.trial_end_date < ?) OR c.status = 'Expired' THEN 1 ELSE 0 END) AS expired_installs,
+                    SUM(CASE WHEN ((c.trial_end_date IS NOT NULL AND c.trial_end_date <> '' AND c.trial_end_date < ?) OR c.status = 'Expired') AND (c.status NOT IN ('Not Contacted', 'New') OR fc.cust_id IS NOT NULL) THEN 1 ELSE 0 END) AS expired_contacted,
+                    SUM(CASE WHEN ((c.trial_end_date IS NOT NULL AND c.trial_end_date <> '' AND c.trial_end_date < ?) OR c.status = 'Expired') AND (c.status = 'Converted to Paid' OR c.subscription_type = 'Paid') THEN 1 ELSE 0 END) AS expired_converted
+                FROM customers c
+                LEFT JOIN (SELECT DISTINCT customer_id AS cust_id FROM followups) fc ON fc.cust_id = c.id
+                {base_where}
+            """
+            stats_params = [today_str, today_str, today_str, today_str, today_str] + list(base_p)
+            stats_row = db.execute(stats_query, stats_params).fetchone()
+
+            tot_installs = (stats_row["total_installs"] if stats_row else 0) or 0
+            contacted_installs = (stats_row["contacted_installs"] if stats_row else 0) or 0
+            pending_followups = (stats_row["pending_followups"] if stats_row else 0) or 0
+            overdue_followups = (stats_row["overdue_followups"] if stats_row else 0) or 0
+            converted_to_paid = (stats_row["converted_to_paid"] if stats_row else 0) or 0
+            closed_count = (stats_row["closed_count"] if stats_row else 0) or 0
+            expired_installs = (stats_row["expired_installs"] if stats_row else 0) or 0
+            expired_contacted = (stats_row["expired_contacted"] if stats_row else 0) or 0
+            expired_converted = (stats_row["expired_converted"] if stats_row else 0) or 0
+
+            contacted_rate = round((contacted_installs / tot_installs * 100), 1) if tot_installs > 0 else 0
+            conversion_rate = round((converted_to_paid / tot_installs * 100), 1) if tot_installs > 0 else 0
+            expired_rate = round((expired_installs / tot_installs * 100), 1) if tot_installs > 0 else 0
+            expired_contact_rate = round((expired_contacted / expired_installs * 100), 1) if expired_installs > 0 else 0
+
+            status_query = f"""
+                SELECT c.status, COUNT(*) AS count
+                FROM customers c
+                {base_where}
+                GROUP BY c.status ORDER BY COUNT(*) DESC
+            """
+            status_rows = db.execute(status_query, list(base_p)).fetchall()
+            status_breakdown = []
+            for r in status_rows:
+                cnt = r["count"]
+                pct = round((cnt / tot_installs * 100), 1) if tot_installs > 0 else 0
+                status_breakdown.append({"status": r["status"] or "New", "count": cnt, "percent": pct})
+
+            daily_query = f"""
+                SELECT SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10) AS install_day,
+                       COUNT(*) AS installs_count,
+                       SUM(CASE WHEN c.status NOT IN ('Not Contacted', 'New') OR fc.cust_id IS NOT NULL THEN 1 ELSE 0 END) AS contacted_count
+                FROM customers c
+                LEFT JOIN (SELECT DISTINCT customer_id AS cust_id FROM followups) fc ON fc.cust_id = c.id
+                {base_where}
+                GROUP BY SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10)
+                ORDER BY SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10) ASC
+            """
+            daily_rows = db.execute(daily_query, list(base_p)).fetchall()
+            daily_volume = []
+            for r in daily_rows[-14:]:
+                c_date = str(r["install_day"] or "")
+                label = c_date
+                try:
+                    d_obj = datetime.strptime(c_date[:10], "%Y-%m-%d")
+                    label = d_obj.strftime("%d %b").lstrip("0")
+                except Exception:
+                    pass
+                daily_volume.append({
+                    "date": c_date,
+                    "label": label,
+                    "installs": r["installs_count"],
+                    "contacted": r["contacted_count"]
+                })
+
+            extra_where = (base_where + " AND ") if base_where else " WHERE "
+            fb_query = f"""
+                SELECT f.feedback, f.issue, f.outcome, c.customer_name, c.phone, c.status, c.trial_end_date
+                FROM followups f
+                JOIN customers c ON c.id = f.customer_id
+                {extra_where} ((f.feedback IS NOT NULL AND f.feedback <> '') OR (f.issue IS NOT NULL AND f.issue <> ''))
+            """
+            feedback_rows = db.execute(fb_query, list(base_p)).fetchall()
+
+            cust_fb_query = f"""
+                SELECT c.feedback, '' AS issue, '' AS outcome, c.customer_name, c.phone, c.status, c.trial_end_date
+                FROM customers c
+                {extra_where} (c.feedback IS NOT NULL AND c.feedback <> '')
+            """
+            cust_fb_rows = db.execute(cust_fb_query, list(base_p)).fetchall()
+
+            all_feedback_items = [dict(r) for r in feedback_rows] + [dict(r) for r in cust_fb_rows]
+
+            sentiment_counts = {"Positive": 0, "Neutral": 0, "Concerns": 0, "Negative": 0}
+            theme_counts = {
+                "Software looks good / Easy to use": 0,
+                "Need more features / Customization": 0,
+                "Pricing inquiry / Plan details": 0,
+                "Requested a demo / Trial": 0,
+                "Need assistance / Support": 0,
+                "Busy / Requested callback later": 0,
+                "Discussing with partner / Decision pending": 0,
+                "Using other software / Not interested": 0
+            }
+
+            expired_feedbacks = []
+
+            positive_words = ["good", "great", "nice", "easy", "satisfied", "interested", "super", "useful", "excellent", "working fine", "like", "love", "happy", "smooth", "best", "convenient", "comfortable", "paid", "convert", "helpful", "fine", "ok"]
+            concerns_words = ["pricing", "price", "expensive", "cost", "discount", "offer", "feature", "customization", "customize", "need more", "missing", "demo", "trial", "training", "doubt", "explain", "how to", "report", "gst", "printer", "thermal", "tax", "integration", "tally", "bill", "invoice", "pos"]
+            negative_words = ["not interested", "bad", "difficult", "stopped", "competitor", "switch", "closed", "not using", "issue", "bug", "error", "unhappy", "problem", "dislike", "reject", "refused", "no need", "waste", "poor", "hate", "uninstalled"]
+            neutral_words = ["call later", "follow up", "will discuss", "busy", "check later", "callback", "ring", "no response", "send details", "whatsapp", "quotation", "price list", "reviewing", "travelling", "out of station", "testing", "decision pending", "discussing with owner"]
+
+            for fb in all_feedback_items:
+                text = ((fb.get("feedback") or "") + " " + (fb.get("issue") or "")).strip().lower()
+                if not text:
+                    continue
+
+                t_end = str(fb.get("trial_end_date") or "")
+                is_exp = (t_end and t_end[:10] < today_str) or fb.get("status") == "Expired"
+                if is_exp:
+                    expired_feedbacks.append({
+                        "phone": fb.get("phone") or "—",
+                        "customer_name": fb.get("customer_name") or "Customer",
+                        "feedback": fb.get("feedback") or fb.get("issue") or "Trial expired follow-up"
+                    })
+
+                has_pos = any(w in text for w in positive_words)
+                has_neg = any(w in text for w in negative_words)
+                has_con = any(w in text for w in concerns_words)
+                has_neu = any(w in text for w in neutral_words)
+
+                if has_neg:
+                    sentiment_counts["Negative"] += 1
+                elif has_con:
+                    sentiment_counts["Concerns"] += 1
+                elif has_pos:
+                    sentiment_counts["Positive"] += 1
+                elif has_neu:
+                    sentiment_counts["Neutral"] += 1
+                else:
+                    sentiment_counts["Neutral"] += 1
+
+                if any(w in text for w in ["easy", "good", "satisfied", "nice", "super", "useful", "excellent", "working fine", "simple"]):
+                    theme_counts["Software looks good / Easy to use"] += 1
+                if any(w in text for w in ["feature", "customization", "customize", "missing", "report", "printer", "thermal", "gst", "tally"]):
+                    theme_counts["Need more features / Customization"] += 1
+                if any(w in text for w in ["pricing", "price", "cost", "expensive", "discount", "offer", "plan"]):
+                    theme_counts["Pricing inquiry / Plan details"] += 1
+                if any(w in text for w in ["demo", "trial", "training", "explain", "walkthrough", "video"]):
+                    theme_counts["Requested a demo / Trial"] += 1
+                if any(w in text for w in ["support", "assistance", "help", "doubt", "setup", "error", "issue", "bug"]):
+                    theme_counts["Need assistance / Support"] += 1
+                if any(w in text for w in ["busy", "call later", "callback", "travelling", "after"]):
+                    theme_counts["Busy / Requested callback later"] += 1
+                if any(w in text for w in ["partner", "discuss", "owner", "decide", "thinking"]):
+                    theme_counts["Discussing with partner / Decision pending"] += 1
+                if any(w in text for w in ["not interested", "other", "competitor", "switch", "no need", "stopped"]):
+                    theme_counts["Using other software / Not interested"] += 1
+
+            total_fb_classified = sum(sentiment_counts.values()) or 1
+            sentiment_breakdown = [
+                {"name": "Positive", "count": sentiment_counts["Positive"], "percent": round(sentiment_counts["Positive"] / total_fb_classified * 100, 1), "icon": "😊", "color": "#10b981"},
+                {"name": "Neutral", "count": sentiment_counts["Neutral"], "percent": round(sentiment_counts["Neutral"] / total_fb_classified * 100, 1), "icon": "😐", "color": "#3b82f6"},
+                {"name": "Concerns", "count": sentiment_counts["Concerns"], "percent": round(sentiment_counts["Concerns"] / total_fb_classified * 100, 1), "icon": "🤔", "color": "#f59e0b"},
+                {"name": "Negative", "count": sentiment_counts["Negative"], "percent": round(sentiment_counts["Negative"] / total_fb_classified * 100, 1), "icon": "😞", "color": "#ef4444"},
+            ]
+
+            sorted_themes = sorted(
+                [{"theme": k, "count": v} for k, v in theme_counts.items() if v > 0],
+                key=lambda x: x["count"],
+                reverse=True
+            )
+            if not sorted_themes:
+                if tot_installs > 0:
+                    sorted_themes = [{"theme": "Installs active in trial (follow up for feedback)", "count": tot_installs}]
+                else:
+                    sorted_themes = [{"theme": "No installs found in this period", "count": 0}]
+            top_themes = sorted_themes[:5]
+
+            word_cloud_tags = [
+                {"text": "Easy to Use", "color": "#10b981", "bg": "#dcfce7", "count": theme_counts.get("Software looks good / Easy to use", 0)},
+                {"text": "Good Product", "color": "#8b5cf6", "bg": "#ede9fe", "count": sentiment_counts["Positive"]},
+                {"text": "More Features", "color": "#2563eb", "bg": "#dbeafe", "count": theme_counts.get("Need more features / Customization", 0)},
+                {"text": "Pricing", "color": "#b45309", "bg": "#fef3c7", "count": theme_counts.get("Pricing inquiry / Plan details", 0)},
+                {"text": "Demo / Trial", "color": "#ec4899", "bg": "#fce7f3", "count": theme_counts.get("Requested a demo / Trial", 0)},
+                {"text": "Customization", "color": "#06b6d4", "bg": "#cffafe", "count": theme_counts.get("Need more features / Customization", 0)},
+                {"text": "Support", "color": "#7c3aed", "bg": "#ede9fe", "count": theme_counts.get("Need assistance / Support", 0)},
+                {"text": "Feature Request", "color": "#0d9488", "bg": "#ccfbf1", "count": max(0, theme_counts.get("Need more features / Customization", 0))}
+            ]
+
+            most_common_theme = top_themes[0]["theme"] if top_themes else "Software looks good / Easy to use"
+            most_common_count = top_themes[0]["count"] if top_themes else 0
+            most_common_quote = "Software looks good and easy to use." if "Easy to use" in most_common_theme else most_common_theme
+
+            limit = min(500, max(1, int(a.get("limit", "200"))))
+            offset = max(0, int(a.get("offset", "0")))
+
+            total_row = db.execute(f"SELECT COUNT(*) FROM customers c{where_clause}", list(p)).fetchone()
+            total_filtered = total_row[0] if total_row else 0
+
+            items_query = f"""
+                SELECT c.id, c.phone, c.customer_name, c.business_name, c.city, c.plan_name, c.subscription_type,
+                       SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10) AS install_date,
+                       c.status, c.trial_end_date, c.next_followup_date, c.usage_count, c.last_activity,
+                       c.feedback,
+                       u.name AS staff
+                FROM customers c
+                LEFT JOIN users u ON u.id = c.assigned_to
+                {where_clause}
+                ORDER BY COALESCE(c.signup_date, c.created_at) DESC, c.id DESC
+                LIMIT {limit} OFFSET {offset}
+            """
+            rows = db.execute(items_query, list(p)).fetchall()
+
+            period_label = "This Month"
+            try:
+                d1 = datetime.strptime(start_date[:10], "%Y-%m-%d").strftime("%d %b %Y")
+                d2 = datetime.strptime(end_date[:10], "%Y-%m-%d").strftime("%d %b %Y")
+                period_label = f"{d1} – {d2}" if d1 != d2 else d1
+            except Exception:
+                pass
+
+            key_takeaways = [
+                f"{tot_installs} total new installs recorded in this period.",
+                f"{contacted_installs} installs ({contacted_rate}%) have been contacted and followed up.",
+                f"{overdue_followups} follow-ups are overdue and require immediate attention.",
+                f"{pending_followups} upcoming callbacks scheduled.",
+                f"{expired_installs} installs have expired ({expired_contacted} followed up, {expired_converted} won back).",
+                f"{converted_to_paid} installs converted to Paid ({conversion_rate}% conversion rate)."
+            ]
+
+            action_plan = [
+                f"Prioritize calling the {overdue_followups} overdue follow-ups today.",
+                f"Reach out to {max(0, tot_installs - contacted_installs)} uncontacted installs to introduce ServicePro.",
+                f"Engage the {max(0, expired_installs - expired_contacted)} uncontacted expired installs with special offers.",
+                f"Convert demo requests and positive feedback into confirmed subscriptions."
+            ]
+
+            close_reason_rows = db.execute(
+                f"SELECT MIN(f.issue) AS keyword, COUNT(*) AS count "
+                f"FROM followups f JOIN customers c ON c.id = f.customer_id "
+                f"{extra_where} f.issue_type = 'Close Reason' AND f.issue IS NOT NULL AND TRIM(f.issue) <> '' "
+                f"GROUP BY LOWER(TRIM(f.issue)) ORDER BY COUNT(*) DESC",
+                list(base_p)
+            ).fetchall()
+            install_close_reasons = [{"keyword": r["keyword"], "count": r["count"]} for r in close_reason_rows]
+
+            return {
+                "metadata": {
+                    "reporting_period": period_label,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "report_date": today().strftime("%d %B %Y")
+                },
+                "kpis": {
+                    "total_installs": tot_installs,
+                    "contacted_installs": contacted_installs,
+                    "contacted_rate": contacted_rate,
+                    "pending_followups": pending_followups,
+                    "overdue_followups": overdue_followups,
+                    "converted_to_paid": converted_to_paid,
+                    "conversion_rate": conversion_rate,
+                    "closed_count": closed_count,
+                    "expired_installs": expired_installs,
+                    "expired_rate": expired_rate,
+                    "expired_contacted": expired_contacted,
+                    "expired_contact_rate": expired_contact_rate,
+                    "expired_converted": expired_converted,
+                    "uncontacted_installs": max(0, tot_installs - contacted_installs),
+                    "feedback_count": len(all_feedback_items)
+                },
+                "status_breakdown": status_breakdown,
+                "daily_volume": daily_volume,
+                "feedback_analysis": {
+                    "total_feedbacks": len(all_feedback_items),
+                    "sentiment_breakdown": sentiment_breakdown,
+                    "top_themes": top_themes,
+                    "word_cloud": word_cloud_tags,
+                    "most_common_quote": most_common_quote,
+                    "most_common_count": most_common_count,
+                    "close_reasons": install_close_reasons
+                },
+                "expired_analysis": {
+                    "total_expired": expired_installs,
+                    "contacted": expired_contacted,
+                    "converted": expired_converted,
+                    "feedbacks": expired_feedbacks[:10]
+                },
+                "key_takeaways": key_takeaways,
+                "action_plan": action_plan,
+                "total": total_filtered,
+                "items": [dict(r) for r in rows]
+            }
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            raise HTTPException(500, f"Installs report error: {str(e)}")
+
+    @app.get("/api/installs-report/export")
+    def export_installs_reports(request: Request, u=Depends(current_user), db=Depends(get_db)):
+        try:
+            where_clause, p, start_date, end_date = build_installs_filters(request.query_params, u)
+            rows = db.execute(
+                f"""
+                SELECT c.id, c.phone, c.customer_name, c.business_name, c.city, c.plan_name, c.subscription_type,
+                       SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10) AS install_date,
+                       c.status, c.trial_end_date, c.next_followup_date, c.usage_count, c.last_activity,
+                       c.feedback,
+                       u.name AS staff
+                FROM customers c
+                LEFT JOIN users u ON u.id = c.assigned_to
+                {where_clause}
+                ORDER BY COALESCE(c.signup_date, c.created_at) DESC, c.id DESC
+                """,
+                list(p)
+            ).fetchall()
+
+            headers = [
+                "Install / Signup Date", "Business Name", "Customer Name", "Phone Number", "City",
+                "Plan", "Subscription Type", "Customer Status", "Trial / Expiry End Date",
+                "Next Follow-up Date", "App Usage Count", "Last Activity", "Feedback / Notes", "Assigned Staff"
+            ]
+            data = [
+                [
+                    r["install_date"] or "—",
+                    r["business_name"] or "—",
+                    r["customer_name"] or "—",
+                    r["phone"] or "—",
+                    r["city"] or "—",
+                    r["plan_name"] or "—",
+                    r["subscription_type"] or "—",
+                    r["status"] or "—",
+                    r["trial_end_date"] or "—",
+                    r["next_followup_date"] or "—",
+                    r["usage_count"] or 1,
+                    r["last_activity"] or "—",
+                    r["feedback"] or "",
+                    r["staff"] or "—"
+                ]
+                for r in rows
+            ]
+            fmt = "csv" if request.query_params.get("format") == "csv" else "xlsx"
+            date_str = today().isoformat()
+            return table_response(headers, data, fmt, f"installs-conversion-report-{date_str}", phone_cols=(3,))
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            raise HTTPException(500, f"Installs report export error: {str(e)}")
+
+    # ---------- paid customers follow-up (active > 2 weeks / check-ins / churn risk) ----------
+    def build_paid_followup_filters(a, u, today_date):
+        try:
+            days = max(1, min(365, int(a.get("days") or "14")))
+        except ValueError:
+            days = 14
+        cutoff_str = (today_date - timedelta(days=days)).isoformat()
+        today_str = today_date.isoformat()
+
+        base_w = [
+            "(c.subscription_type = 'Paid' OR c.paid = 1 OR c.status = 'Converted to Paid')",
+            "c.status <> 'Closed'"
+        ]
+        base_p = []
+
+        user_param = str(a.get("user_id") or a.get("assigned_to") or "").strip()
+        if user_param and user_param != "all":
+            if user_param == "none":
+                base_w.append("c.assigned_to IS NULL")
+            elif user_param == "my":
+                base_w.append("(c.assigned_to = ? OR EXISTS (SELECT 1 FROM followups f_u WHERE f_u.customer_id = c.id AND f_u.user_id = ?))")
+                base_p += [u["id"], u["id"]]
+            elif user_param.isdigit():
+                base_w.append("(c.assigned_to = ? OR EXISTS (SELECT 1 FROM followups f_u WHERE f_u.customer_id = c.id AND f_u.user_id = ?))")
+                base_p += [int(user_param), int(user_param)]
+
+        q = (a.get("q") or "").strip()[:100]
+        if q:
+            like = f"%{esc(q)}%"
+            clause = "c.business_name LIKE ? ESCAPE '\\' OR c.customer_name LIKE ? ESCAPE '\\' OR c.city LIKE ? ESCAPE '\\' OR c.plan_name LIKE ? ESCAPE '\\'"
+            base_p += [like, like, like, like]
+            digits = re.sub(r"\D", "", q)
+            if len(digits) >= 3:
+                clause += " OR c.phone LIKE ?"
+                base_p.append(f"%{digits}%")
+            base_w.append(f"({clause})")
+
+        tab = (a.get("tab") or "active_2w").strip()
+        tab_w = list(base_w)
+        tab_p = list(base_p)
+
+        active_2w_cond = "c.status <> 'Closed' AND (c.user_status = 'Active' OR c.user_status IS NULL OR c.user_status = '') AND SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10) <= ?"
+        inactive_2w_cond = "c.status <> 'Closed' AND (c.user_status = 'Inactive' OR (c.last_activity IS NOT NULL AND c.last_activity <> '' AND SUBSTRING(c.last_activity, 1, 10) < ?) OR (c.trial_end_date IS NOT NULL AND c.trial_end_date <> '' AND SUBSTRING(c.trial_end_date, 1, 10) < ?))"
+        due_cond = "c.status <> 'Closed' AND c.next_followup_date IS NOT NULL AND c.next_followup_date <> '' AND c.next_followup_date <= ?"
+
+        if tab == "active_2w":
+            tab_w.append(active_2w_cond)
+            tab_p.append(cutoff_str)
+        elif tab == "needs_checkin":
+            tab_w.append(active_2w_cond + " AND (c.last_contact_date IS NULL OR c.last_contact_date = '' OR c.last_contact_date < ?)")
+            tab_p += [cutoff_str, cutoff_str]
+        elif tab == "inactive_2w":
+            tab_w.append(inactive_2w_cond)
+            tab_p += [cutoff_str, today_str]
+        elif tab == "due":
+            tab_w.append(due_cond)
+            tab_p.append(today_str)
+        # else 'all': just base_w
+
+        base_where = " WHERE " + " AND ".join(base_w)
+        tab_where = " WHERE " + " AND ".join(tab_w)
+        return base_where, base_p, tab_where, tab_p, days, cutoff_str, today_str, tab
+
+    @app.get("/api/paid-followups")
+    def paid_followups(request: Request, u=Depends(current_user), db=Depends(get_db)):
+        try:
+            a = request.query_params
+            today_date = today()
+            base_where, base_p, tab_where, tab_p, days, cutoff_str, today_str, tab = build_paid_followup_filters(a, u, today_date)
+
+            summary_query = f"""
+                SELECT
+                    COUNT(*) AS all_paid,
+                    SUM(CASE WHEN c.status <> 'Closed' AND (c.user_status = 'Active' OR c.user_status IS NULL OR c.user_status = '') AND SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10) <= ? THEN 1 ELSE 0 END) AS active_2w,
+                    SUM(CASE WHEN c.status <> 'Closed' AND (c.user_status = 'Active' OR c.user_status IS NULL OR c.user_status = '') AND SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10) <= ? AND (c.last_contact_date IS NULL OR c.last_contact_date = '' OR c.last_contact_date < ?) THEN 1 ELSE 0 END) AS needs_checkin,
+                    SUM(CASE WHEN c.status <> 'Closed' AND (c.user_status = 'Inactive' OR (c.last_activity IS NOT NULL AND c.last_activity <> '' AND SUBSTRING(c.last_activity, 1, 10) < ?) OR (c.trial_end_date IS NOT NULL AND c.trial_end_date <> '' AND SUBSTRING(c.trial_end_date, 1, 10) < ?)) THEN 1 ELSE 0 END) AS inactive_2w,
+                    SUM(CASE WHEN c.status <> 'Closed' AND c.next_followup_date IS NOT NULL AND c.next_followup_date <> '' AND c.next_followup_date <= ? THEN 1 ELSE 0 END) AS due_followups,
+                    SUM(CASE WHEN c.status <> 'Closed' AND (c.last_contact_date IS NOT NULL AND c.last_contact_date >= ?) THEN 1 ELSE 0 END) AS contacted_recently
+                FROM customers c
+                {base_where}
+            """
+            s_params = [cutoff_str, cutoff_str, cutoff_str, cutoff_str, today_str, today_str, cutoff_str] + list(base_p)
+            s_row = db.execute(summary_query, s_params).fetchone()
+
+            summary = {
+                "all_paid": (s_row["all_paid"] if s_row else 0) or 0,
+                "active_2w": (s_row["active_2w"] if s_row else 0) or 0,
+                "needs_checkin": (s_row["needs_checkin"] if s_row else 0) or 0,
+                "inactive_2w": (s_row["inactive_2w"] if s_row else 0) or 0,
+                "due_followups": (s_row["due_followups"] if s_row else 0) or 0,
+                "contacted_recently": (s_row["contacted_recently"] if s_row else 0) or 0,
+            }
+
+            pg = a.get("page", "1")
+            page = max(1, int(pg)) if pg.isdigit() else 1
+            limit = min(200, max(1, int(a.get("limit") or "50")))
+            offset = (page - 1) * limit
+
+            total = db.execute(f"SELECT COUNT(*) FROM customers c{tab_where}", list(tab_p)).fetchone()[0]
+
+            sort_by = (a.get("sort") or "needs_followup").strip()
+            if sort_by == "usage":
+                order_by = "c.usage_count DESC, c.last_activity DESC, c.id DESC"
+            elif sort_by == "oldest_joined":
+                order_by = "COALESCE(c.signup_date, c.created_at) ASC, c.id ASC"
+            elif sort_by == "recent_active":
+                order_by = "c.last_activity DESC, c.usage_count DESC, c.id DESC"
+            elif sort_by == "least_active":
+                order_by = "CASE WHEN c.last_activity IS NULL OR c.last_activity = '' THEN 0 ELSE 1 END ASC, c.last_activity ASC, c.id DESC"
+            else:
+                order_by = "CASE WHEN c.last_contact_date IS NULL OR c.last_contact_date = '' THEN 0 ELSE 1 END ASC, c.last_contact_date ASC, c.usage_count DESC, c.id DESC"
+
+            rows = db.execute(
+                f"SELECT c.*, u.name AS staff, "
+                f"SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10) AS joined_date "
+                f"FROM customers c LEFT JOIN users u ON u.id = c.assigned_to "
+                f"{tab_where} ORDER BY {order_by} LIMIT {limit} OFFSET {offset}",
+                list(tab_p)
+            ).fetchall()
+
+            items = [dict(r) for r in rows]
+            if items:
+                cids = [it["id"] for it in items]
+                ph = ",".join("?" * len(cids))
+                fb_rows = db.execute(
+                    f"SELECT f.customer_id, f.contact_date, f.outcome, f.feedback, f.next_action, u.name AS caller "
+                    f"FROM followups f LEFT JOIN users u ON u.id = f.user_id "
+                    f"WHERE f.customer_id IN ({ph}) "
+                    f"ORDER BY f.contact_date DESC, f.id DESC",
+                    cids
+                ).fetchall()
+                latest_map = {}
+                count_map = {}
+                for fr in fb_rows:
+                    cid_val = fr["customer_id"]
+                    count_map[cid_val] = count_map.get(cid_val, 0) + 1
+                    if cid_val not in latest_map:
+                        latest_map[cid_val] = dict(fr)
+                for it in items:
+                    lat = latest_map.get(it["id"])
+                    it["followup_count"] = count_map.get(it["id"], 0)
+                    it["latest_followup"] = lat
+                    if lat and lat.get("feedback") and not it.get("feedback"):
+                        it["feedback"] = lat["feedback"]
+
+            return {
+                "summary": summary,
+                "days": days,
+                "cutoff_date": cutoff_str,
+                "today": today_str,
+                "tab": tab,
+                "total": total,
+                "page": page,
+                "pages": max(1, (total + limit - 1) // limit),
+                "items": items
+            }
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            raise HTTPException(500, f"Paid follow-ups error: {str(e)}")
+
+    @app.get("/api/paid-followups/export")
+    def export_paid_followups(request: Request, u=Depends(current_user), db=Depends(get_db)):
+        try:
+            a = request.query_params
+            today_date = today()
+            _, _, tab_where, tab_p, _, _, _, tab = build_paid_followup_filters(a, u, today_date)
+            rows = db.execute(
+                f"SELECT c.*, u.name AS staff, SUBSTRING(COALESCE(c.signup_date, c.created_at), 1, 10) AS joined_date "
+                f"FROM customers c LEFT JOIN users u ON u.id = c.assigned_to "
+                f"{tab_where} ORDER BY c.last_contact_date ASC, c.usage_count DESC",
+                list(tab_p)
+            ).fetchall()
+            headers = [
+                "Business Name", "Customer Name", "Phone", "City", "Plan", "Subscription",
+                "User Status", "Joined / Active Since", "App Usage", "Last Active",
+                "Customer Status", "Last Contact Date", "Next Follow-up Date", "Feedback / Notes", "Assigned Staff"
+            ]
+            data = [
+                [
+                    r["business_name"] or "—",
+                    r["customer_name"] or "—",
+                    r["phone"] or "—",
+                    r["city"] or "—",
+                    r["plan_name"] or "—",
+                    r["subscription_type"] or "Paid",
+                    r["user_status"] or "Active",
+                    r["joined_date"] or "—",
+                    r["usage_count"] or 0,
+                    r["last_activity"] or "—",
+                    r["status"] or "—",
+                    r["last_contact_date"] or "Never",
+                    r["next_followup_date"] or "—",
+                    r["feedback"] or "",
+                    r["staff"] or "—"
+                ]
+                for r in rows
+            ]
+            fmt = "csv" if a.get("format") == "csv" else "xlsx"
+            return table_response(headers, data, fmt, f"paid-followups-{tab}-{today_date.isoformat()}", phone_cols=(2,))
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            raise HTTPException(500, f"Paid follow-ups export error: {str(e)}")
 
     # ---------- users ----------
     @app.get("/api/users")

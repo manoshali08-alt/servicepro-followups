@@ -1,12 +1,17 @@
 services:
   app:
     build: .
-    ports: ["${PORT:-8000}:8000"]
+    ports: ["${PORT:-8080}:8000"]
     environment:
       APP_ENV: ${APP_ENV:-development}      # use "production" only behind HTTPS (cookies become Secure)
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Kolkata}
+      DB_TYPE: mssql
+      MSSQL_HOST: ${MSSQL_HOST:-72.61.246.168}
+      MSSQL_PORT: ${MSSQL_PORT:-1433}
+      MSSQL_USER: ${MSSQL_USER:-CMP}
+      MSSQL_PASSWORD: ${MSSQL_PASSWORD:-Sr@983683}
+      MSSQL_DATABASE: ${MSSQL_DATABASE:-ComplaintManagement}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Kolkata}
-    volumes: ["servicepro-data:/data"]
-volumes:
-  servicepro-data:
+      POSTHOG_API_KEY: ${POSTHOG_API_KEY:-phx_B4AUqKjQkMpf2rLm8PvtTi8C64rb5NXQfwoLXKT5TsHX5PYV}
+    restart: unless-stopped

@@ -14,7 +14,7 @@ from .phone import normalize_phone
 logger = logging.getLogger("servicepro.posthog")
 
 # Default credentials fallback to project config or environment variables
-DEFAULT_POSTHOG_API_KEY = "phx_NBi25YmY4dgxCPXktcLvbaheZ3YpLTQrMAqV8b8Ygt9irUsQ"
+DEFAULT_POSTHOG_API_KEY = "phx_B4AUqKjQkMpf2rLm8PvtTi8C64rb5NXQfwoLXKT5TsHX5PYV"
 DEFAULT_POSTHOG_PROJECT_ID = "326668"
 DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com"
 
@@ -30,8 +30,8 @@ WITH user_statuses AS (
         any(e.properties.$geoip_city_name) AS city,
 
         ifNull(
-            any(e.person.properties.phone),
-            any(e.properties.phoneNumber)
+            ifNull(any(e.person.properties.phone), any(e.properties.phoneNumber)),
+            any(e.properties.phone)
         ) AS phone_number,
 
         any(e.properties.$current_url) AS current_url,
@@ -76,35 +76,27 @@ WITH user_statuses AS (
             ELSE 'OTP Signup'
         END AS signup_stage,
 
-        COUNT(*) AS usage_count
+        COUNT(*) AS usage_count,
+        countIf(e.properties.$ip = '122.165.244.134') AS office_ip_count
 
     FROM events e
     WHERE
         e.timestamp >= now() - INTERVAL 365 DAY
-        AND e.properties.$current_url LIKE '%service.buyp.ai%'
-        AND e.properties.$ip != '122.165.244.134'
         AND e.event IN (
             'otp_sign_up_successful',
+            'mobile_otp_sign_up_successful',
             'subscription_payment_succeeded',
             'trial_started',
-            'user_signed_up',
-            '$pageview',
-            'business_setup_completed'
+            'business_setup_completed',
+            'user_signed_up'
         )
-
+        AND e.properties.$current_url LIKE '%service.buyp.ai%'
     GROUP BY e.distinct_id
-
-    HAVING SUM(
-        CASE
-            WHEN e.event != '$pageview'
-            THEN 1
-            ELSE 0
-        END
-    ) > 0
+    HAVING office_ip_count = 0
 )
 
 SELECT
-    COUNT(*) OVER() AS total_unique_users,
+    1 AS total_unique_users,
 
     distinct_id,
     campaign,
@@ -138,7 +130,40 @@ ORDER BY last_activity DESC
 LIMIT 10000;
 """
 
-EXCLUDED_PHONES = {"919342804461", "+919342804461", "9600698893", "+919600698893"}
+RAW_EXCLUDED_10_DIGITS = {
+    "9342804461",
+    "9600698893",
+    "9159556342",
+    "9047281212",
+    "8610158175",
+    "9600745265",
+}
+
+EXCLUDED_PHONES = set()
+for _num in RAW_EXCLUDED_10_DIGITS:
+    EXCLUDED_PHONES.add(_num)
+    EXCLUDED_PHONES.add(f"+91{_num}")
+    EXCLUDED_PHONES.add(f"91{_num}")
+    EXCLUDED_PHONES.add(f"+{_num}")
+    EXCLUDED_PHONES.add(f"0{_num}")
+
+
+def _to_local_iso(val: Any) -> Optional[str]:
+    """Convert PostHog UTC timestamp strings to APP_TIMEZONE (Asia/Kolkata) ISO format."""
+    if not val:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(os.environ.get("APP_TIMEZONE", "Asia/Kolkata"))
+        dt_obj = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt_obj.tzinfo is None:
+            dt_obj = dt_obj.replace(tzinfo=ZoneInfo("UTC"))
+        return dt_obj.astimezone(tz).isoformat()
+    except Exception:
+        return s
 
 
 def fetch_posthog_users(api_key: Optional[str] = None, project_id: Optional[str] = None, host: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -154,11 +179,42 @@ def fetch_posthog_users(api_key: Optional[str] = None, project_id: Optional[str]
         "User-Agent": "ServicePro-Followups/1.0"
     }
 
+    # First fetch all distinct_ids and phones associated with office IP 122.165.244.134
+    office_excluded_ids = set()
+    office_excluded_phones = set()
+    try:
+        ip_query = """
+        SELECT DISTINCT
+            e.distinct_id,
+            ifNull(ifNull(e.person.properties.phone, e.properties.phoneNumber), e.properties.phone) AS phone
+        FROM events e
+        WHERE e.timestamp >= now() - INTERVAL 365 DAY
+          AND e.properties.$ip = '122.165.244.134'
+        """
+        ip_body = json.dumps({"query": {"kind": "HogQLQuery", "query": ip_query}}).encode("utf-8")
+        ip_req = urllib.request.Request(url, data=ip_body, headers=headers, method="POST")
+        with urllib.request.urlopen(ip_req, timeout=30) as ip_resp:
+            ip_data = json.loads(ip_resp.read().decode("utf-8"))
+            for r in ip_data.get("results", []):
+                did = str(r[0]) if r[0] else ""
+                ph = str(r[1]) if r[1] else ""
+                if did:
+                    office_excluded_ids.add(did)
+                    clean_did = "".join(c for c in did if c.isdigit())
+                    if len(clean_did) >= 10:
+                        office_excluded_phones.add(clean_did[-10:])
+                if ph:
+                    clean_ph = "".join(c for c in ph if c.isdigit())
+                    if len(clean_ph) >= 10:
+                        office_excluded_phones.add(clean_ph[-10:])
+    except Exception as e:
+        logger.warning(f"Could not fetch office IP exclusion list: {e}")
+
     body = json.dumps({"query": {"kind": "HogQLQuery", "query": HOGQL_QUERY}}).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
 
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=180) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         err_msg = e.read().decode("utf-8", errors="replace")
@@ -192,7 +248,24 @@ def fetch_posthog_users(api_key: Optional[str] = None, project_id: Optional[str]
         distinct_id = str(row[1]) if row[1] is not None else ""
         raw_phone = str(row[4]) if row[4] else (distinct_id if distinct_id.isdigit() and len(distinct_id) >= 10 else "")
         phone, err = normalize_phone(raw_phone)
-        if not phone or err or phone in EXCLUDED_PHONES or raw_phone in EXCLUDED_PHONES:
+        clean_raw = "".join(c for c in raw_phone if c.isdigit())
+        clean_p = "".join(c for c in (phone or "") if c.isdigit())
+
+        if (
+            not phone
+            or err
+            or phone in EXCLUDED_PHONES
+            or raw_phone in EXCLUDED_PHONES
+            or clean_p[-10:] in RAW_EXCLUDED_10_DIGITS
+            or clean_raw[-10:] in RAW_EXCLUDED_10_DIGITS
+        ):
+            continue
+
+        # Strictly exclude any distinct_id, phone, or IP associated with office IP 122.165.244.134
+        ip_addr = str(row[6]) if row[6] else ""
+        if ip_addr == "122.165.244.134" or distinct_id in office_excluded_ids:
+            continue
+        if clean_p[-10:] in office_excluded_phones or clean_raw[-10:] in office_excluded_phones:
             continue
 
         sub_type = str(row[8]) if row[8] in ("Paid", "Trial", "Free") else "Free"
@@ -211,8 +284,8 @@ def fetch_posthog_users(api_key: Optional[str] = None, project_id: Optional[str]
             "signup_stage": stage,
             "user_status": u_status,
             "usage_count": max(1, usage),
-            "last_activity": str(row[12]) if row[12] else None,
-            "signup_date": str(row[14]) if row[14] else None,
+            "last_activity": _to_local_iso(row[12]),
+            "signup_date": _to_local_iso(row[14]),
         })
 
     # Deduplicate by phone: combine usage_count, keep latest activity, prioritize Paid status
@@ -251,6 +324,15 @@ def fetch_posthog_users(api_key: Optional[str] = None, project_id: Optional[str]
 
 def sync_posthog_to_db(db) -> Dict[str, int]:
     """Fetch from PostHog and sync/upsert into customers table."""
+    # Clean up any existing records for excluded phone numbers
+    for p10 in RAW_EXCLUDED_10_DIGITS:
+        try:
+            db.execute("DELETE FROM followups WHERE customer_id IN (SELECT id FROM customers WHERE phone LIKE ?)", (f"%{p10}%",))
+            db.execute("DELETE FROM customers WHERE phone LIKE ?", (f"%{p10}%",))
+        except Exception as e:
+            logger.warning(f"Failed to purge excluded phone {p10}: {e}")
+    db.commit()
+
     users = fetch_posthog_users()
     added = 0
     updated = 0

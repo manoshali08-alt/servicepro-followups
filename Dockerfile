@@ -13,8 +13,8 @@ COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/ .
 COPY --from=web /web/dist ./static
-ENV APP_ENV=production DATABASE_PATH=/data/servicepro.db
-RUN useradd -m app && mkdir -p /data && chown app /data
+ENV APP_ENV=production
+RUN useradd -m app
 USER app
 EXPOSE 8000
 # One worker: SQLite is single-writer and the login throttle is in-process.
